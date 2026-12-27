@@ -250,7 +250,7 @@ extension Email.ID {
     func refresh() async {
         let sources = sources
         guard let jmap, !sources.isEmpty else { return }
-        let wanted = query
+        let wanted = query, before = changes
         if loaded != wanted { list = MailList() }
         isLoading = true
         defer { if query == wanted { isLoading = false } }
@@ -258,7 +258,8 @@ extension Email.ID {
         await attempt {
             async let mailboxes = jmap.mailboxes()
             let pages = try await jmap.emails(sources), boxes = try await mailboxes
-            guard query == wanted else { return }
+            // Something was archived or marked meanwhile, and this may be from before that: ask again.
+            guard query == wanted, changes == before else { return }
             var fresh = MailList(sources)
             fresh.add(pages)
             isLive = true
@@ -266,6 +267,7 @@ extension Email.ID {
             save()
             done = true
         }
+        if changes != before, query == wanted, !Task.isCancelled { return await refresh() }
         // The server says it has changed, or its old address no longer works.
         if jmap.isOutdated || !done && query == wanted && !Task.isCancelled { await resync() }
     }
@@ -274,7 +276,10 @@ extension Email.ID {
         guard let jmap, loaded == query, !list.reachedEnd else { return }
         let wanted = query, next = list.next
         await attempt {
-            let pages = try await jmap.emails(next)
+            let pages: [Page]
+            do { pages = try await jmap.emails(next) }
+            // The last message shown was deleted elsewhere, so there is no telling where to go on from.
+            catch let error as JMAPError where error.type == "anchorNotFound" { return await refresh() }
             // The list may have been refreshed meanwhile; these pages only fit where they were asked for.
             guard query == wanted, list.next.map(\.after) == next.map(\.after) else { return }
             list.add(pages)
@@ -307,11 +312,15 @@ extension Email.ID {
 
     // MARK: Changes. The server goes first; the list changes only once it agrees.
 
+    /// How many have been made, so a refresh can tell whether it was overtaken.
+    private var changes = 0
+
     func set(_ keyword: String, _ on: Bool, for email: Email) async {
         guard let jmap else { return }
         await attempt {
             let boxes = try await jmap.update(email.id, ["keywords/\(keyword)": on ? true : NSNull()])
             guard self.jmap != nil else { return }
+            changes += 1
             allMailboxes[email.accountId] = boxes
             if let index = emails.firstIndex(where: { $0.id == email.id }) {
                 list.emails[index].keywords[keyword] = on ? true : nil
@@ -354,6 +363,7 @@ extension Email.ID {
         await attempt {
             let boxes = try await jmap.update(email.id, patch)
             guard self.jmap != nil else { return }
+            changes += 1
             allMailboxes[email.accountId] = boxes
             list.emails.removeAll { $0.id == email.id }
             if emailID == email.id { emailID = nil }

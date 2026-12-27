@@ -180,7 +180,7 @@ struct MessageList: View {
             }
             if !store.list.reachedEnd {
                 ProgressView().frame(maxWidth: .infinity)
-                    .task(id: store.emails.count) { await store.loadMore() }
+                    .task(id: store.list.next.map(\.after)) { await store.loadMore() }
             }
         }
         .listStyle(.plain)

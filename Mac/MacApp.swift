@@ -132,6 +132,7 @@ private func menuItem(_ title: String, on: Bool = false, run: @escaping () -> Vo
     }
 
     func signIn(_ account: Account) async throws {
+        guard account.webPage("x") != nil else { throw JMAPError("The web address for messages isn't valid.") }
         let client = try await JMAP(server: account.server, username: account.username, secret: account.secret)
         try Keychain.save(account)
         self.account = account; jmap = client
@@ -177,11 +178,8 @@ private func menuItem(_ title: String, on: Bool = false, run: @escaping () -> Vo
     }
 
     /// Opens a message, or the inbox, in the web app.
-    // The path is this server's own (its new-mail notifications use it too); JMAP has no standard for one.
     func open(_ email: Email? = nil) {
-        guard let account, let server = try? JMAP.sessionURL(account.server),
-              let id = (email?.emailId ?? "").addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(["-", "_"])),
-              let url = URL(string: "/inbox" + (id.isEmpty ? "" : "/" + id), relativeTo: server) else { return }
+        guard let url = account?.webPage(email?.emailId) else { return }
         NSWorkspace.shared.open(url)
         Task { try? await Task.sleep(for: .seconds(5)); await refresh() } // the web app has marked it read by then
     }
@@ -201,9 +199,10 @@ struct SignInView: View {
                 TextField("Server", text: $account.server)
                 TextField("Username (optional)", text: $account.username)
                 SecureField("App password or API token", text: $account.secret)
+                TextField("Web address of a message", text: Binding { account.web ?? Account.defaultWeb } set: { account.web = $0 })
             }
             .focused($typing)
-            Text(error ?? "Create an app password with JMAP access in your mail server's settings. Leave the username empty to send it as a token.")
+            Text(error ?? "Create an app password with JMAP access in your mail server's settings. Leave the username empty to send it as a token.\n\nThe web address is what a click on a message opens: a path on your server, or a full address, with {id} for the message.")
                 .font(.callout).foregroundStyle(error == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
                 .fixedSize(horizontal: false, vertical: true)
             Button("Sign In") { signIn() }

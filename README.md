@@ -19,7 +19,8 @@ It has no ads or tracking code, and your login is kept in the Keychain.
 
 ## How to get it
 
-For now, only by building it yourself with Xcode, as described below. There is no App Store version, public TestFlight or Mac download. The iPhone app needs a paid Apple Developer account, because Apple requires one for notifications.
+- **Mac:** download [TinyMail.zip](https://github.com/frzzyone/tinymail/releases/latest/download/TinyMail.zip), unzip it and move TinyMail to Applications. It doesn't update itself; new versions are on the [releases page](https://github.com/frzzyone/tinymail/releases).
+- **iPhone and iPad:** for now, only by building it yourself with Xcode, as described below. There is no App Store version or public TestFlight. It needs a paid Apple Developer account, because Apple requires one for notifications.
 
 ## Good to know
 
@@ -27,7 +28,7 @@ For now, only by building it yourself with Xcode, as described below. There is n
 - A message you haven't finished stays on that device, not in the server's Drafts, and only one is kept at a time.
 - JavaScript in mail never runs. Remote images load everywhere except in Spam, so senders can tell that you opened a message.
 - One login at a time, with up to about eight mail accounts in it.
-- The Mac app only lists mail: you read and write in the web app. It checks once a minute and shows no notifications. Its links use `/inbox/<email id>`, as JMAP has no standard for them; change `Inbox.open` if your server differs.
+- The Mac app only lists mail: you read and write in the web app. It checks once a minute and shows no notifications. JMAP has no standard for web links, so if a click opens the wrong page, sign out and enter your server's own web address when you sign in again.
 
 ## Build
 
@@ -54,6 +55,7 @@ To run your own relay, put your team id and APNs key id in `relay/wrangler.jsonc
 | `node relay/check.mjs` | tests the relay |
 | `python3 dev/fakejmap.py` | the fake server alone; sign in to `http://localhost:8765` with token `test-token` |
 | `sh dev/mac.sh` | builds the Mac app and installs it in Applications |
+| `NOTARY_PROFILE=name sh dev/release.sh` | makes the signed and notarized Mac download, without publishing it |
 | `sh dev/upload.sh` | uploads the iPhone app to TestFlight |
 
 ## License and credits

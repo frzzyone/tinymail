@@ -19,6 +19,20 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         await fails("plain http refused", containing: "https") { _ = try JMAP.sessionURL("http://example.com") }
         await fails("bad token", containing: "credentials") { _ = try await JMAP(server: server, username: "", secret: "no") }
 
+        // Where a click in the Mac app leads.
+        for (web, message, inbox) in [
+            (nil, "https://mail.example.com/inbox/a%2Fb", "https://mail.example.com/inbox"),
+            ("https://web.example.org/#/mail/{id}?x=1", "https://web.example.org/#/mail/a%2Fb?x=1", "https://web.example.org/#/mail"),
+            ("web.example.org/m/{id}", "https://web.example.org/m/a%2Fb", "https://web.example.org/m"),
+            ("", "https://mail.example.com/", "https://mail.example.com/"),
+            ("file:///etc/{id}", nil, nil), ("javascript://x/{id}", nil, nil),
+        ] as [(String?, String?, String?)] {
+            let account = Account(server: "mail.example.com", web: web)
+            expect(account.webPage("a/b")?.absoluteString == message && account.webPage()?.absoluteString == inbox, "web address \(web ?? "by default")")
+        }
+        let older = try JSONDecoder().decode(Account.self, from: Data(#"{"server":"s","username":"u","secret":"x"}"#.utf8))
+        expect(older == Account(server: "s", username: "u", secret: "x"), "a login saved by an older version still loads")
+
         let jmap = try await JMAP(server: server, username: "", secret: "test-token") // also follows the redirect
         let ids = try await jmap.identities()
         expect(ids.map(\.id) == ["i1"] && ids[0].accountId == "a1", "identities skip the wildcard and the account that can't send")

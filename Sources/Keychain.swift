@@ -3,6 +3,26 @@ import Security
 
 struct Account: Codable, Equatable {
     var server = "", username = "", secret = ""
+    /// Where the server's web app shows a message, for the Mac app. Missing from logins saved before it existed.
+    var web: String?
+    static let defaultWeb = "/inbox/{id}"
+
+    /// The web page of a message, or of the inbox: the address up to where the id would go.
+    func webPage(_ email: String? = nil) -> URL? {
+        guard let server = try? JMAP.sessionURL(server) else { return nil }
+        var text = (web ?? Self.defaultWeb).trimmingCharacters(in: .whitespaces)
+        if let email {
+            guard let id = email.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(["-", "_"])) else { return nil }
+            text = text.replacing("{id}", with: id)
+        } else if let id = text.firstRange(of: "{id}") {
+            text = String(text[..<id.lowerBound])
+            while text.hasSuffix("/") { text.removeLast() }
+        }
+        if !text.isEmpty, !text.hasPrefix("/"), !text.contains("://") { text = "https://" + text }
+        guard let url = URL(string: text.isEmpty ? "/" : text, relativeTo: server)?.absoluteURL,
+              ["http", "https"].contains(url.scheme), url.host() != nil else { return nil }
+        return url
+    }
 }
 
 /// What the app and its notification extension both need, as JSON in generic-password items.

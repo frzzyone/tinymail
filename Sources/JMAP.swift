@@ -101,12 +101,13 @@ struct JMAPError: LocalizedError {
     let errorDescription: String?
     /// The server said no, so nothing was done.
     let refused: Bool
-    init(_ message: String, refused: Bool = false) { errorDescription = message; self.refused = refused }
+    let type: String?
+    init(_ message: String, refused: Bool = false, type: String? = nil) { errorDescription = message; self.refused = refused; self.type = type }
     /// A method-level error or SetError object: `{type, description?}`.
     init(_ object: [String: Any]) {
         let type = object["type"] as? String
         self.init(object["description"] as? String ?? "Server error: \(type ?? "unknown")",
-                  refused: type != nil && type != "serverPartialFail") // the one error that leaves changes behind (RFC 8620 section 3.6.2)
+                  refused: type != nil && type != "serverPartialFail", type: type) // the one error that leaves changes behind (RFC 8620 section 3.6.2)
     }
     static let maybeSent = JMAPError("The connection to the server failed while sending, so your message may have been sent. Check Sent before trying again.")
 }

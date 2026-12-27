@@ -8,7 +8,7 @@ configFiles: {Debug: Local.xcconfig, Release: Local.xcconfig} # yours, not in gi
 settings:
   SWIFT_VERSION: "6.0"
   SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
-  CURRENT_PROJECT_VERSION: 7 # each upload to TestFlight needs a higher one
+  CURRENT_PROJECT_VERSION: 8 # each upload to TestFlight needs a higher one
 targets:
   TinyMail:
     type: application
@@ -73,11 +73,13 @@ targets:
       path: Mac/Info.plist
       properties:
         CFBundleDisplayName: TinyMail
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSUIElement: true # no Dock icon
         NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
     settings:
       PRODUCT_NAME: TinyMail
+      MARKETING_VERSION: "1.0" # the download's version, tagged v1.0
       PRODUCT_BUNDLE_IDENTIFIER: com.frzzy.tinymail.mac
       ASSETCATALOG_COMPILER_APPICON_NAME: MacIcon
       ENABLE_HARDENED_RUNTIME: YES
