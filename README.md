@@ -1,14 +1,39 @@
 # TinyMail
 
-A small mail app for servers that speak [JMAP](https://jmap.io) (RFC 8620 and 8621). SwiftUI, no dependencies.
+A small, fast mail app for iPhone, iPad and the Mac menu bar, for people whose mail server speaks [JMAP](https://jmap.io), the modern open standard for mail.
 
-- **iPhone and iPad** (`Sources`, `Notify`): all accounts of one login, a unified inbox, search, reply, forward, archive, notifications and a badge. JavaScript in mail never runs, and remote images are blocked in Spam.
-- **Mac** (`Mac`): a menu in the menu bar with the newest mail. A click opens the message in the server's web app at `/inbox/<email id>`; JMAP has no standard for that address, so change `Inbox.open` if yours differs.
-- **Push relay** (`relay`): a Cloudflare Worker that turns JMAP pushes into Apple ones. It only learns that something changed, never what.
+## What it does
+
+- **One inbox for everything.** Every mail account of your login in a single list, and search across all your mail.
+- **Opens at once.** The iPhone app shows your inbox as you left it, then catches up with the server.
+- **The usual jobs, close at hand.** Reply, forward, archive, delete, flag and move. An unfinished message is still there if iOS closes the app.
+- **Notifications without handing over your mail.** They show the sender and subject, but the relay that passes them on only learns that something changed. This needs a relay of your own, see below.
+- **Your newest mail in the Mac menu bar.** The latest 15 messages, or only the unread ones. A click opens the message in your mail server's web app.
+
+It has no ads or tracking code, and your login is kept in the Keychain.
+
+## What you need
+
+- An iPhone or iPad with iOS or iPadOS 18, or a Mac with macOS 15, or newer.
+- A mail server that supports JMAP mail (RFC 8620 and 8621) over https, and an app password or API token for it. Gmail, Outlook.com and iCloud logins don't work, and neither do servers with only IMAP. So far TinyMail has been used with one real server, so others may turn up surprises.
+
+## How to get it
+
+For now, only by building it yourself with Xcode, as described below. There is no App Store version, public TestFlight or Mac download. The iPhone app needs a paid Apple Developer account, because Apple requires one for notifications.
+
+## Good to know
+
+- Messages are written as plain text. There is no Bcc, and you can't attach files to a new message; forwarding keeps the attachments.
+- A message you haven't finished stays on that device, not in the server's Drafts, and only one is kept at a time.
+- JavaScript in mail never runs. Remote images load everywhere except in Spam, so senders can tell that you opened a message.
+- One login at a time, with up to about eight mail accounts in it.
+- The Mac app only lists mail: you read and write in the web app. It checks once a minute and shows no notifications. Its links use `/inbox/<email id>`, as JMAP has no standard for them; change `Inbox.open` if your server differs.
 
 ## Build
 
-Needs Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen). Create `Local.xcconfig` (git ignores it), without spaces or comments:
+SwiftUI, with no dependencies. The iPhone app is in `Sources`, its notifications in `Notify`, the Mac app in `Mac`, and the push relay, a Cloudflare Worker, in `relay`.
+
+Needs a recent Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen). Create `Local.xcconfig` (git ignores it), without spaces or comments:
 
 ```
 DEVELOPMENT_TEAM=your Apple team id
@@ -30,3 +55,7 @@ To run your own relay, put your team id and APNs key id in `relay/wrangler.jsonc
 | `python3 dev/fakejmap.py` | the fake server alone; sign in to `http://localhost:8765` with token `test-token` |
 | `sh dev/mac.sh` | builds the Mac app and installs it in Applications |
 | `sh dev/upload.sh` | uploads the iPhone app to TestFlight |
+
+## License and credits
+
+[MIT](LICENSE). The app icon was drawn for TinyMail; the symbols inside the app are Apple's SF Symbols. Written with [Claude Code](https://claude.com/claude-code).
