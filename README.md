@@ -1,4 +1,4 @@
-# TinyMail
+# Tinymail
 
 A small, fast mail app for iPhone, iPad and the Mac menu bar, for people whose mail server speaks [JMAP](https://jmap.io), the modern open standard for mail.
 
@@ -15,11 +15,11 @@ It has no ads or tracking code, and your login is kept in the Keychain.
 ## What you need
 
 - An iPhone or iPad with iOS or iPadOS 18, or a Mac with macOS 15, or newer.
-- A mail server that supports JMAP mail (RFC 8620 and 8621) over https, and an app password or API token for it. Gmail, Outlook.com and iCloud logins don't work, and neither do servers with only IMAP. So far TinyMail has been used with one real server, so others may turn up surprises.
+- A mail server that supports JMAP mail (RFC 8620 and 8621) over https, and an app password or API token for it. Gmail, Outlook.com and iCloud logins don't work, and neither do servers with only IMAP. So far Tinymail has been used with one real server, so others may turn up surprises.
 
 ## How to get it
 
-- **Mac:** download [TinyMail.zip](https://github.com/frzzyone/tinymail/releases/latest/download/TinyMail.zip), unzip it and move TinyMail to Applications. It doesn't update itself; new versions are on the [releases page](https://github.com/frzzyone/tinymail/releases).
+- **Mac:** download [Tinymail.zip](https://github.com/frzzyone/tinymail/releases/latest/download/Tinymail.zip), unzip it and move Tinymail to Applications. It doesn't update itself; new versions are on the [releases page](https://github.com/frzzyone/tinymail/releases).
 - **iPhone and iPad:** for now, only by building it yourself with Xcode, as described below. There is no App Store version or public TestFlight. It needs a paid Apple Developer account, because Apple requires one for notifications.
 
 ## Good to know
@@ -60,4 +60,4 @@ To run your own relay, put your team id and APNs key id in `relay/wrangler.jsonc
 
 ## License and credits
 
-[MIT](LICENSE). The app icon was drawn for TinyMail; the symbols inside the app are Apple's SF Symbols. Written with [Claude Code](https://claude.com/claude-code).
+[MIT](LICENSE). The app icon was drawn for Tinymail; the symbols inside the app are Apple's SF Symbols. Written with [Claude Code](https://claude.com/claude-code).

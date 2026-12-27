@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds TinyMail and uploads it to TestFlight with the App Store Connect key. Works with the Mac locked.
+# Builds Tinymail and uploads it to TestFlight with the App Store Connect key. Works with the Mac locked.
 # First raise CURRENT_PROJECT_VERSION in project.yml. Usage: dev/upload.sh [export options, default dev/testflight.plist]
 set -e
 cd "$(dirname "$0")/.."

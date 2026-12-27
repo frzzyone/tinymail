@@ -1,4 +1,4 @@
-// Turns JMAP pushes (RFC 8620 section 7.2) into Apple pushes for TinyMail. Logs only failures and never sees mail:
+// Turns JMAP pushes (RFC 8620 section 7.2) into Apple pushes for Tinymail. Logs only failures and never sees mail:
 // the server says only that something changed, and the phone fetches the rest itself.
 // The app subscribes with https://<relay>/<its APNs token>. Production only, like the key: a token from a debug build is
 // unknown there, so its subscription is dropped.
@@ -30,7 +30,7 @@ export default {
 		let text, data;
 		if (body?.["@type"] === "PushVerification") {
 			// Not a silent push: Apple holds those back. The phone replaces the text once it has returned the code.
-			text = "Open TinyMail to finish turning on notifications";
+			text = "Open Tinymail to finish turning on notifications";
 			data = { subscription: String(body.pushSubscriptionId), code: String(body.verificationCode) };
 		} else if (body?.["@type"] === "StateChange") {
 			// The text is what shows if the phone can't reach the mail server.
@@ -43,7 +43,7 @@ export default {
 				authorization: `bearer ${await bearer(env)}`, "apns-topic": TOPIC, "apns-push-type": "alert", "apns-priority": "10",
 				"apns-expiration": String(Math.floor(Date.now() / 1000) + 86400),
 			},
-			body: JSON.stringify({ aps: { alert: { title: "TinyMail", body: text }, sound: "default", "mutable-content": 1 }, ...data }),
+			body: JSON.stringify({ aps: { alert: { title: "Tinymail", body: text }, sound: "default", "mutable-content": 1 }, ...data }),
 		});
 		if (response.ok) return new Response(null, { status: 204 });
 		const { reason } = await response.json().catch(() => ({}));

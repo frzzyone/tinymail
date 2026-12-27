@@ -26,7 +26,7 @@ struct LoginView: View {
             }
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
-            .navigationTitle("TinyMail")
+            .navigationTitle("Tinymail")
         }
     }
 

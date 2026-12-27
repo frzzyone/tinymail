@@ -1,4 +1,4 @@
-// TinyMail for the Mac: a menu of the newest mail. Picking one opens it in the web app.
+// Tinymail for the Mac: a menu of the newest mail. Picking one opens it in the web app.
 import ServiceManagement
 import SwiftUI
 
@@ -34,7 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         withObservationTracking {
             let failing = inbox.failing, unread = inbox.unread
             item.button?.title = failing ? "!" : unread > 0 ? "\(unread)" : ""
-            item.button?.setAccessibilityLabel(failing ? "TinyMail, can't check mail" : "TinyMail, \(unread) unread")
+            item.button?.setAccessibilityLabel(failing ? "Tinymail, can't check mail" : "Tinymail, \(unread) unread")
         } onChange: { Task { @MainActor in self.showUnread() } }
     }
 
@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.signInWindow?.close()
                 self?.signInWindow = nil
             }))
-            window.title = "Sign In to TinyMail"
+            window.title = "Sign In to Tinymail"
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
             window.center()
@@ -82,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             menu.addItem(menuItem("Sign In…") { [weak self] in self?.signIn() })
         }
-        menu.addItem(menuItem("Quit TinyMail") { NSApp.terminate(nil) })
+        menu.addItem(menuItem("Quit Tinymail") { NSApp.terminate(nil) })
     }
 
     private static let dot = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Unread")?

@@ -34,7 +34,7 @@ nonisolated final class NotificationService: UNNotificationServiceExtension, @un
             // The mail server sends nothing until it gets this code back.
             try await jmap.verifyPush(id, code: code)
             let done = UNMutableNotificationContent()
-            done.title = "TinyMail"
+            done.title = "Tinymail"
             done.body = "Notifications are on"
             return done
         }
@@ -59,7 +59,7 @@ nonisolated final class NotificationService: UNNotificationServiceExtension, @un
             // Nothing for the inbox: a copy of sent mail, or Spam. No banner or sound, but it needs a text, or the push's own shows.
             let quiet = UNMutableNotificationContent()
             quiet.interruptionLevel = .passive
-            quiet.title = "TinyMail"
+            quiet.title = "Tinymail"
             quiet.body = "Nothing new in your inbox"
             quiet.badge = news.unread as NSNumber
             return quiet

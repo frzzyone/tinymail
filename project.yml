@@ -8,7 +8,7 @@ configFiles: {Debug: Local.xcconfig, Release: Local.xcconfig} # yours, not in gi
 settings:
   SWIFT_VERSION: "6.0"
   SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
-  CURRENT_PROJECT_VERSION: 8 # each upload to TestFlight needs a higher one
+  CURRENT_PROJECT_VERSION: 9 # each upload to TestFlight needs a higher one
 targets:
   TinyMail:
     type: application
@@ -23,7 +23,7 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: TinyMail
+        CFBundleDisplayName: Tinymail
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false # only iOS's own HTTPS and Keychain
         PushRelay: $(PUSH_RELAY)
@@ -49,7 +49,7 @@ targets:
     info:
       path: Notify/Info.plist
       properties:
-        CFBundleDisplayName: TinyMail
+        CFBundleDisplayName: Tinymail
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
         NSExtension:
@@ -72,14 +72,14 @@ targets:
     info:
       path: Mac/Info.plist
       properties:
-        CFBundleDisplayName: TinyMail
+        CFBundleDisplayName: Tinymail
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSUIElement: true # no Dock icon
         NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
     settings:
-      PRODUCT_NAME: TinyMail
-      MARKETING_VERSION: "1.0" # the download's version, tagged v1.0
+      PRODUCT_NAME: Tinymail
+      MARKETING_VERSION: "1.0.1" # the download's version, tagged v1.0.1
       PRODUCT_BUNDLE_IDENTIFIER: com.frzzy.tinymail.mac
       ASSETCATALOG_COMPILER_APPICON_NAME: MacIcon
       ENABLE_HARDENED_RUNTIME: YES
