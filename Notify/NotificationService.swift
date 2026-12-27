@@ -1,0 +1,74 @@
+import UserNotifications
+
+/// The push only says that something arrived. This asks the mail server what, before the notification shows.
+// Unchecked: both are set before any task starts, and only the main actor touches them after that.
+nonisolated final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable {
+    private var deliver: ((UNNotificationContent) -> Void)?
+    private var original: UNNotificationContent?
+
+    override func didReceive(_ request: UNNotificationRequest, withContentHandler handler: @escaping (UNNotificationContent) -> Void) {
+        deliver = handler; original = request.content
+        let id = request.identifier
+        Task { @MainActor in
+            let content = try? await Self.content(for: original?.userInfo ?? [:])
+            finish(content)
+            // ponytail: hiding a push outright needs an entitlement Apple grants on request; a quiet one is taken back instead.
+            guard content?.interruptionLevel == .passive else { return }
+            try? await Task.sleep(for: .seconds(1))
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        }
+    }
+
+    /// Out of time: show the text that came with the push.
+    override func serviceExtensionTimeWillExpire() { Task { @MainActor in finish(nil) } }
+
+    @MainActor private func finish(_ content: UNNotificationContent?) {
+        if let content = content ?? original { deliver?(content) }
+        deliver = nil // it may be called only once
+    }
+
+    @MainActor private static func content(for push: [AnyHashable: Any]) async throws -> UNNotificationContent? {
+        guard let account = Keychain.load() else { return nil }
+        let jmap = try await JMAP(server: account.server, username: account.username, secret: account.secret)
+        if let id = push["subscription"] as? String, let code = push["code"] as? String {
+            // The mail server sends nothing until it gets this code back.
+            try await jmap.verifyPush(id, code: code)
+            let done = UNMutableNotificationContent()
+            done.title = "TinyMail"
+            done.body = "Notifications are on"
+            return done
+        }
+        // Mail may come for weeks without the app being opened. At most hourly; a failure leaves it to the next push.
+        let device = Date.now.timeIntervalSince(Keychain.renewed ?? .distantPast) > 3600 ? Keychain.device : nil
+        async let renewal: Void? = if let device { try? jmap.renewPush(device: device) } else { nil }
+        let news = try await jmap.news(since: Keychain.notified)
+        if await renewal != nil { Keychain.renewed = .now } // before the notification shows: iOS may stop this right after
+        // Asked again: another push may have announced some of it while this one was waiting for the server.
+        let mail = news.mail.filter { $0.receivedAt > Keychain.notified ?? .distantPast }
+        let contents = mail.map { email in
+            let content = UNMutableNotificationContent()
+            content.title = email.from?.first?.display ?? "New mail"
+            content.body = email.title
+            content.sound = .default
+            content.badge = news.unread as NSNumber
+            content.threadIdentifier = email.accountId
+            content.userInfo = ["account": email.accountId, "email": email.emailId]
+            return content
+        }
+        guard let newest = contents.first else {
+            // Nothing for the inbox: a copy of sent mail, or Spam. No banner or sound, but it needs a text, or the push's own shows.
+            let quiet = UNMutableNotificationContent()
+            quiet.interruptionLevel = .passive
+            quiet.title = "TinyMail"
+            quiet.body = "Nothing new in your inbox"
+            quiet.badge = news.unread as NSNumber
+            return quiet
+        }
+        Keychain.notified = mail[0].receivedAt
+        // One push can stand for several messages; this one can only become the newest.
+        for older in contents.dropFirst().reversed() {
+            try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: older, trigger: nil))
+        }
+        return newest
+    }
+}

@@ -1,0 +1,87 @@
+name: TinyMail
+options:
+  bundleIdPrefix: com.frzzy
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+configFiles: {Debug: Local.xcconfig, Release: Local.xcconfig} # yours, not in git; see README.md
+settings:
+  SWIFT_VERSION: "6.0"
+  SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+  CURRENT_PROJECT_VERSION: 7 # each upload to TestFlight needs a higher one
+targets:
+  TinyMail:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    dependencies: [{target: Notify}]
+    entitlements:
+      path: TinyMail.entitlements
+      properties:
+        aps-environment: development # the upload to TestFlight switches it to production
+        keychain-access-groups: [$(AppIdentifierPrefix)com.frzzy.tinymail]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: TinyMail
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false # only iOS's own HTTPS and Keychain
+        PushRelay: $(PUSH_RELAY)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        # Plain http is only for images in mail, and for a local server; JMAP.swift further limits that to localhost.
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true, NSAllowsArbitraryLoadsInWebContent: true}
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.frzzy.tinymail
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      TARGETED_DEVICE_FAMILY: "1,2"
+      CODE_SIGN_STYLE: Automatic
+  # Fills in who wrote and about what when a push arrives, also with the app closed and the phone locked.
+  Notify:
+    type: app-extension
+    platform: iOS
+    sources: [Notify, Sources/JMAP.swift, Sources/Keychain.swift]
+    entitlements:
+      path: Notify/Notify.entitlements
+      properties:
+        keychain-access-groups: [$(AppIdentifierPrefix)com.frzzy.tinymail]
+    info:
+      path: Notify/Info.plist
+      properties:
+        CFBundleDisplayName: TinyMail
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.frzzy.tinymail.notify
+      TARGETED_DEVICE_FAMILY: "1,2"
+      CODE_SIGN_STYLE: Automatic
+  # Only a menu in the Mac's menu bar: the newest mail, opened in the web app.
+  TinyMailMac:
+    type: application
+    platform: macOS
+    sources: [Mac, Sources/JMAP.swift, Sources/Keychain.swift]
+    entitlements:
+      path: Mac/TinyMailMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+    info:
+      path: Mac/Info.plist
+      properties:
+        CFBundleDisplayName: TinyMail
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSUIElement: true # no Dock icon
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+    settings:
+      PRODUCT_NAME: TinyMail
+      PRODUCT_BUNDLE_IDENTIFIER: com.frzzy.tinymail.mac
+      ASSETCATALOG_COMPILER_APPICON_NAME: MacIcon
+      ENABLE_HARDENED_RUNTIME: YES
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO # no debugger access
+      # Signed with the certificate on this Mac; needs no profile, so Xcode's login isn't used.
+      CODE_SIGN_STYLE: Manual
+      CODE_SIGN_IDENTITY: Apple Development

@@ -1,0 +1,11 @@
+// Deploy: cd relay && wrangler deploy. The key: wrangler secret put APNS_KEY < AuthKey_XXXX.p8
+{
+	"name": "tinymail-push",
+	"main": "worker.js",
+	"compatibility_date": "2026-05-20",
+	"workers_dev": true,
+	"preview_urls": false,
+	// Only what worker.js itself logs: Apple's refusals. A log of every push would fill up with the phone's token.
+	"observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
+	"vars": { "APNS_TEAM_ID": "Y9NZ58HM2S", "APNS_KEY_ID": "M4FXHY55MN" }
+}
