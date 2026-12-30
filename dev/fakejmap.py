@@ -9,6 +9,7 @@ import struct
 import zlib
 import os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 PORT, TOKEN, ACCT = 8765, "test-token", "a1"
 MAX_SET = 2  # changes in one Email/set; low, so that the app has to split them
@@ -351,6 +352,12 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, answer)
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer's own looks up this computer's name first, which can take half a minute.
+        TCPServer.server_bind(self)
+
+
 if __name__ == "__main__":
     print(f"http://localhost:{PORT}  token: {TOKEN}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    Server(("127.0.0.1", PORT), Handler).serve_forever()

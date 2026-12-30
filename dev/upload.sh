@@ -3,7 +3,8 @@
 # First raise CURRENT_PROJECT_VERSION in project.yml. Usage: dev/upload.sh [export options, default dev/testflight.plist]
 set -e
 cd "$(dirname "$0")/.."
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+# The Xcode in Applications, whatever its name (Xcode.app, Xcode-27.3.0.app), unless DEVELOPER_DIR already names one.
+export DEVELOPER_DIR="${DEVELOPER_DIR:-$(ls -d /Applications/Xcode*.app/Contents/Developer | tail -1)}"
 options=${1:-dev/testflight.plist}
 out=$(mktemp -d)
 

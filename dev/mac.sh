@@ -2,7 +2,8 @@
 # Builds Tinymail for the Mac, puts it in Applications and starts it. Works with the Mac locked. Usage: dev/mac.sh
 set -e
 cd "$(dirname "$0")/.."
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+# The Xcode in Applications, whatever its name (Xcode.app, Xcode-27.3.0.app), unless DEVELOPER_DIR already names one.
+export DEVELOPER_DIR="${DEVELOPER_DIR:-$(ls -d /Applications/Xcode*.app/Contents/Developer | tail -1)}"
 app=/Applications/Tinymail.app
 out=$(mktemp -d)
 . dev/xcode-login.sh

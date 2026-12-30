@@ -5,7 +5,8 @@
 # is in a keychain of its own, unlock that first and name it: KEYCHAIN=path sh dev/release.sh
 set -e
 cd "$(dirname "$0")/.."
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+# The Xcode in Applications, whatever its name (Xcode.app, Xcode-27.3.0.app), unless DEVELOPER_DIR already names one.
+export DEVELOPER_DIR="${DEVELOPER_DIR:-$(ls -d /Applications/Xcode*.app/Contents/Developer | tail -1)}"
 . ./Local.xcconfig
 out=build/release
 
