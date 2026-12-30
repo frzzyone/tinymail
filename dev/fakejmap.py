@@ -80,6 +80,10 @@ for n in range(4, 64):
     add(f"e{n}", ann if n % 2 else bo, f"Older message {n}", f"2026-11-{30 - n // 3:02d}T12:{59 - n % 60:02d}:00Z",
         text=f"Body of message {n}", seen=True)
 
+PASS = "\r\n mx.example.com;\r\n spf=pass;\r\n dmarc=pass header.from=example.com"
+emails["e2"]["header:Authentication-Results:asRaw:all"] = [PASS]
+emails["e1"]["header:Authentication-Results:asRaw:all"] = [" mx.example.com; dmarc=fail", PASS]  # the second one is the sender's own
+
 # A second account on the same login. `run` points the globals at the account each call names.
 stores = {ACCT: (mailboxes, emails)}
 mailboxes, emails = {"t-in": {**mailboxes["mb-in"], "id": "t-in"}, "t-ar": {**mailboxes["mb-ar"], "id": "t-ar"}}, {}
@@ -240,7 +244,7 @@ def run(request):
                 result = query(a)
             elif name == "Email/get":
                 found = [emails[i] for i in reversed(a["ids"]) if i in emails]
-                result = {"list": [{k: e[k] for k in a["properties"]} for e in found]}
+                result = {"list": [{k: e.get(k, []) if k.startswith("header:") else e[k] for k in a["properties"]} for e in found]}
             elif name == "Email/set":
                 result = email_set(a, created)
             elif name == "EmailSubmission/set":

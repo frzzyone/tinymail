@@ -67,6 +67,9 @@ extension Email.ID {
     private var isLive = false
     private(set) var list = MailList()
     private(set) var isLoading = false
+    /// The last check couldn't reach the server, so the list may be old.
+    private(set) var isOffline = false
+    private var answers = 0 // so a check that timed out can't hide that a later one worked
     private(set) var opened: Email?
     /// The account whose mailboxes are shown. Messages carry their own: act on that one, not this.
     private(set) var accountID: String?
@@ -111,6 +114,7 @@ extension Email.ID {
               let client = try? JMAP(server: account.server, username: account.username, secret: account.secret, saved: saved) else { return false }
         jmap = client; identities = saved.identities; allMailboxes = saved.mailboxes
         restoreDraft()
+        genuine = saved.genuine; checked = genuine
         showStart()
         list = MailList(sources, showing: saved.emails); loaded = query
         if let id = tapped { tapped = nil; open(id) }
@@ -138,10 +142,40 @@ extension Email.ID {
     }
 
     private func save() {
-        guard isLive, let jmap, loaded == query, query.search.isEmpty, accountID == jmap.primaryAccountId || showsAllInboxes,
-              mailboxID == startMailbox else { return }
-        Snapshot(jmap, mailboxes: allMailboxes, identities: identities, emails: emails).save()
+        guard isLive, let jmap, showsStart else { return }
+        Snapshot(jmap, mailboxes: allMailboxes, identities: identities, emails: emails, genuine: genuine).save()
     }
+
+    private var showsStart: Bool {
+        loaded == query && query.search.isEmpty && (accountID == jmap?.primaryAccountId || showsAllInboxes) && mailboxID == startMailbox
+    }
+
+    /// Downloads the newest messages in the inbox, and unread ones further down, so they open at once.
+    private func keepMail() {
+        guard let jmap, showsStart else { return }
+        let newest = emails.prefix(50), unreadInboxes = sources.map {
+            Source(account: $0.account, filter: $0.filter.merging(["notKeyword": "$seen"]) { $1 })
+        }
+        keeping?.cancel()
+        keeping = Task {
+            var ids = newest.map(\.id)
+            do { // whatever fails is tried again after the next check
+                if unread > newest.count(where: \.isUnread) {
+                    // ponytail: at most 100 unread per account; page through them if someone keeps more.
+                    ids += try await jmap.emails(unreadInboxes, limit: 100).flatMap(\.emails).map(\.id).filter { !ids.contains($0) }
+                }
+                if Task.isCancelled { return }
+                SavedMail.deleteAll(except: Set(ids))
+                let missing = ids.filter { !SavedMail.has($0) }
+                for start in stride(from: 0, to: missing.count, by: 5) { // small, so a weak signal still gets some through
+                    let mail = try await jmap.full(Array(missing[start..<min(start + 5, missing.count)]), ahead: true)
+                    if Task.isCancelled { return } // signed out, or a newer check took over
+                    mail.forEach(SavedMail.save)
+                }
+            } catch {}
+        }
+    }
+    private var keeping: Task<Void, Never>?
 
     private var startMailbox: String? {
         jmap.flatMap { $0.accounts.count > 1 ? Self.allInboxes : mailbox(role: "inbox", in: $0.primaryAccountId)?.id }
@@ -193,8 +227,10 @@ extension Email.ID {
         if let jmap, let device = Keychain.device { Task { try? await jmap.unsubscribe(device: device) } }
         UIApplication.shared.unregisterForRemoteNotifications() // stops them even if the server didn't hear
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        tapped = nil
+        tapped = nil; pending = [:]; isOffline = false
         Keychain.delete(); Snapshot.delete()
+        keeping?.cancel(); SavedMail.deleteAll()
+        genuine = []; checked = []; Avatars.shared.deleteAll()
         try? FileManager.default.removeItem(at: JMAP.downloads)
         account = nil; jmap = nil; loaded = nil
         identities = []; allMailboxes = [:]; list = MailList()
@@ -228,7 +264,7 @@ extension Email.ID {
         if Keychain.notified == nil { Keychain.notified = .now }
         do {
             try await jmap.subscribe(device: device, url: relay.appending(path: token.map { String(format: "%02x", $0) }.joined()))
-        } catch where !(error is URLError || error is CancellationError || pushFailed) { // offline: the next launch tries again
+        } catch where !(error is URLError || error.isTemporary || error is CancellationError || pushFailed) { // offline: the next launch tries again
             pushFailed = true
             self.error = "New mail notifications are off. \(error.localizedDescription)"
         } catch {}
@@ -264,7 +300,9 @@ extension Email.ID {
             fresh.add(pages)
             isLive = true
             allMailboxes = boxes; list = fresh; loaded = wanted
-            save()
+            isOffline = false; answers += 1
+            save(); keepMail()
+            Task { await checkSenders() }
             done = true
         }
         if changes != before, query == wanted, !Task.isCancelled { return await refresh() }
@@ -283,23 +321,44 @@ extension Email.ID {
             // The list may have been refreshed meanwhile; these pages only fit where they were asked for.
             guard query == wanted, list.next.map(\.after) == next.map(\.after) else { return }
             list.add(pages)
+            isOffline = false; answers += 1
+            Task { await checkSenders() }
         }
+    }
+
+    /// Mail proven to come from the address it shows. Only that gets a logo, or a fake bank would look like the real one.
+    private(set) var genuine: Set<Email.ID> = []
+    private var checked: Set<Email.ID> = []
+
+    private func checkSenders() async {
+        let new = emails.map(\.id).filter { !checked.contains($0) }
+        guard let jmap, !new.isEmpty else { return }
+        checked.formUnion(new)
+        do {
+            let found = try await jmap.genuine(new)
+            guard self.jmap != nil else { return }
+            genuine.formUnion(found)
+            save()
+        } catch { checked.subtract(new) } // asked again after the next check
     }
 
     /// Loads the selected message in full and marks it read.
     func openSelected() async {
         opened = nil
-        guard let jmap, let id = emailID else { return }
-        do {
-            let email = try await jmap.email(id)
+        guard let id = emailID else { return }
+        await persist("open") {
+            guard let jmap else { return }
+            let email: Email
+            if let shown = emails.first(where: { $0.id == id }), var saved = SavedMail.load(id) {
+                saved.keywords = shown.keywords; saved.mailboxIds = shown.mailboxIds
+                email = saved
+            } else { email = try await jmap.email(id) }
             guard emailID == id, self.jmap != nil else { return }
             opened = email
             clearNotification(id)
-            if email.isUnread { await set("$seen", true, for: email) }
-        } catch {
-            await attempt { throw error }
-            if emailID == id, !Task.isCancelled { emailID = nil } // back to the list, not an endless spinner
+            if email.isUnread { Task { await set("$seen", true, for: email) } } // also if the message is closed meanwhile
         }
+        if emailID == id, opened == nil, !Task.isCancelled { emailID = nil } // back to the list, not an endless spinner
     }
 
     private func clearNotification(_ id: Email.ID) {
@@ -316,9 +375,9 @@ extension Email.ID {
     private var changes = 0
 
     func set(_ keyword: String, _ on: Bool, for email: Email) async {
-        guard let jmap else { return }
-        await attempt {
-            let boxes = try await jmap.update(email.id, ["keywords/\(keyword)": on ? true : NSNull()])
+        await persist("\(email.id) \(keyword)") {
+            guard let jmap else { return }
+            guard let boxes = try await update(email.id, ["keywords/\(keyword)": on ? true : NSNull()], on: jmap) else { return }
             guard self.jmap != nil else { return }
             changes += 1
             allMailboxes[email.accountId] = boxes
@@ -328,6 +387,12 @@ extension Email.ID {
             if opened?.id == email.id { opened?.keywords[keyword] = on ? true : nil }
             save()
         }
+    }
+
+    /// Nil if the message was deleted elsewhere: a saved copy still opens, so that is found out here. The list then catches up.
+    private func update(_ id: Email.ID, _ patch: [String: Any], on jmap: JMAP) async throws -> [Mailbox]? {
+        do { return try await jmap.update(id, patch) }
+        catch let error as JMAPError where error.type == "notFound" { changes += 1; await refresh(); return nil }
     }
 
     /// Archiving only takes mail out of the inbox, so other labels stay.
@@ -359,9 +424,9 @@ extension Email.ID {
     }
 
     private func change(_ email: Email, _ patch: [String: Any]) async {
-        guard let jmap else { return }
-        await attempt {
-            let boxes = try await jmap.update(email.id, patch)
+        await persist("\(email.id) mailbox") {
+            guard let jmap else { return }
+            guard let boxes = try await update(email.id, patch, on: jmap) else { return }
             guard self.jmap != nil else { return }
             changes += 1
             allMailboxes[email.accountId] = boxes
@@ -378,10 +443,28 @@ extension Email.ID {
         self.draft = nil // closes the composer
     }
 
-    func attempt(_ work: () async throws -> Void) async {
+    /// Only what trying again can't fix is worth an alert. The rest shows as `isOffline`, and the result says to try again.
+    @discardableResult func attempt(_ work: () async throws -> Void) async -> Bool {
+        let wanted = query, before = answers
         do { try await work() }
         catch is CancellationError {}
         catch let error as URLError where error.code == .cancelled {}
+        catch where error.isTemporary {
+            if query == wanted, answers == before { isOffline = true }
+            return true
+        }
         catch { self.error = error.localizedDescription }
+        return false
     }
+
+    /// Keeps trying until the server has answered, or until something newer with the same key takes over.
+    /// So only for work that may be repeated. Sending isn't: it could go out twice.
+    // ponytail: only while the app runs. If iOS closes it first, the change is lost and the list shows the mail as it was.
+    func persist(_ key: String, _ work: () async throws -> Void) async {
+        let mine = UUID()
+        pending[key] = mine
+        while await attempt(work), (try? await Task.sleep(for: .seconds(5))) != nil, pending[key] == mine {}
+        if pending[key] == mine { pending[key] = nil }
+    }
+    private var pending: [String: UUID] = [:]
 }

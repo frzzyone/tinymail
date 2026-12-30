@@ -5,7 +5,7 @@ A small, fast mail app for iPhone, iPad and the Mac menu bar, for people whose m
 ## What it does
 
 - **One inbox for everything.** Every mail account of your login in a single list, and search across all your mail.
-- **Opens at once.** The iPhone app shows your inbox as you left it, then catches up with the server.
+- **Opens at once.** The iPhone app shows your inbox as you left it, then catches up with the server. Your newest and unread inbox messages are kept on the phone, so they open without waiting.
 - **The usual jobs, close at hand.** Reply, forward, archive, delete, flag and move. An unfinished message is still there if iOS closes the app.
 - **Notifications without handing over your mail.** They show the sender and subject, but the relay that passes them on only learns that something changed. This needs a relay of your own, see below.
 - **Your newest mail in the Mac menu bar.** The latest 15 messages, or only the unread ones. A click opens the message in your mail server's web app.
@@ -27,6 +27,7 @@ It has no ads or tracking code, and your login is kept in the Keychain.
 - Messages are written as plain text. There is no Bcc, and you can't attach files to a new message; forwarding keeps the attachments.
 - A message you haven't finished stays on that device, not in the server's Drafts, and only one is kept at a time.
 - JavaScript in mail never runs. Remote images load everywhere except in Spam, so senders can tell that you opened a message.
+- Next to each message is the sender's photo from your contacts, the company's logo or initials. Logos come straight from the sender's own domain, and only for mail your server has verified (DMARC), so the company can tell that someone looked up its logo.
 - One login at a time, with up to about eight mail accounts in it.
 - The Mac app only lists mail: you read and write in the web app. It checks once a minute and shows no notifications. JMAP has no standard for web links, so if a click opens the wrong page, sign out and enter your server's own web address when you sign in again.
 

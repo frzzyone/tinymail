@@ -30,6 +30,11 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
             let account = Account(server: "mail.example.com", web: web)
             expect(account.webPage("a/b")?.absoluteString == message && account.webPage()?.absoluteString == inbox, "web address \(web ?? "by default")")
         }
+        // What is tried again, and what is worth an alert.
+        var busy = JMAPError("busy"), broken = JMAPError("broken"); busy.status = 503; broken.status = 500
+        expect(URLError(.timedOut).isTemporary && busy.isTemporary && JMAPError(["type": "serverUnavailable"]).isTemporary
+            && !broken.isTemporary && !URLError(.serverCertificateUntrusted).isTemporary && !JMAPError.maybeSent.isTemporary
+            && !JMAPError(["type": "notFound"]).isTemporary, "temporary errors told apart")
         let older = try JSONDecoder().decode(Account.self, from: Data(#"{"server":"s","username":"u","secret":"x"}"#.utf8))
         expect(older == Account(server: "s", username: "u", secret: "x"), "a login saved by an older version still loads")
 
@@ -174,11 +179,33 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         try await jmap.unsubscribe(device: "d1")
         await fails("unsubscribed", containing: "notFound") { try await jmap.verifyPush("push2", code: "code-push2") }
 
+        // Avatars.
+        let genuine = try await jmap.genuine([id("e1"), id("e2"), id("e3"), id("t1", in: "a2")])
+        expect(genuine == [id("e2")], "only mail our own server verified is genuine")
+        expect(!Sender.passes("mx; spf=pass (dmarc=pass); dkim=pass header.i=\"; dmarc=pass\"") && !Sender.passes("dmarc=pass") && Sender.passes("mx; DMARC=pass (p=NONE) header.from=x.com"), "a sender can't write the verdict")
+        expect(Sender.domains("a@e.mail.shop.com") == ["e.mail.shop.com", "mail.shop.com", "shop.com"] && Sender.domains("a@m.shop.com.vn") == ["m.shop.com.vn", "shop.com.vn"]
+               && Sender.domains("a@shop.com") == ["shop.com"], "logo domains")
+        expect(["a@gmail.com", "a@10.0.0.1", "a@x/../y.com", "a@localhost", "a@nas.local", "a", "a@b..com"].allSatisfy { Sender.domains($0).isEmpty }, "no logo for personal or odd addresses")
+        expect(Sender.initials("Ann Lee") == "AL" && Sender.initials("Đào Huy Thành (Sales)") == "ĐT" && Sender.initials("billing@x.com") == "B" && Sender.initials("") == "", "initials")
+        expect(Sender.logo(bimi: "v=BIMI1; l=https://x.com/a.svg; a=")?.absoluteString == "https://x.com/a.svg" && Sender.logo(bimi: "v=BIMI1; l=; a=") == nil && Sender.logo(bimi: "v=BIMI1; l=http://x.com/a.svg") == nil, "BIMI record")
+
+        // Messages kept on the phone.
+        SavedMail.folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        SavedMail.protection = []
+        let both2 = try await jmap.full([id("e1"), id("e2"), id("e1", in: "a2")])
+        both2.forEach(SavedMail.save)
+        expect(both2.count == 3 && both2.allSatisfy { SavedMail.load($0.id) == $0 }, "kept messages read back the same, by account")
+        SavedMail.deleteAll(except: [id("e2")])
+        expect(!SavedMail.has(id("e1")) && !SavedMail.has(id("e1", in: "a2")) && SavedMail.has(id("e2")), "only wanted messages stay")
+        expect(!SavedMail.has(id("../a1/e2")) && !SavedMail.has(id("a1/e2", in: "..")) && !SavedMail.has(id("e2/")), "ids can't leave the folder")
+        SavedMail.deleteAll()
+        expect(!SavedMail.has(id("e2")), "kept messages deleted")
+
         // The saved start: same mail, still split by account, and usable without logging in again.
         // Not through the file: that is refused while the Mac is locked, as it should be.
         let saved = try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(
-            Snapshot(jmap, mailboxes: all, identities: ids, emails: shownFirst)))
-        expect(saved.emails == shownFirst && saved.identities == ids && saved.mailboxes == all, "saved start reads back the same")
+            Snapshot(jmap, mailboxes: all, identities: ids, emails: shownFirst, genuine: genuine)))
+        expect(saved.emails == shownFirst && saved.genuine == genuine && saved.identities == ids && saved.mailboxes == all, "saved start reads back the same")
         let resumed = try JMAP(server: server, username: "", secret: "test-token", saved: saved)
         expect(try await resumed.mailboxes().count == 2 && resumed.accounts == jmap.accounts, "saved start talks to the server")
         await fails("saved start of another server refused") { _ = try JMAP(server: "https://example.com", username: "", secret: "x", saved: saved) }

@@ -102,6 +102,7 @@ struct JMAPError: LocalizedError {
     /// The server said no, so nothing was done.
     let refused: Bool
     let type: String?
+    var status = 0 // HTTP, if that is what failed
     init(_ message: String, refused: Bool = false, type: String? = nil) { errorDescription = message; self.refused = refused; self.type = type }
     /// A method-level error or SetError object: `{type, description?}`.
     init(_ object: [String: Any]) {
@@ -110,6 +111,19 @@ struct JMAPError: LocalizedError {
                   refused: type != nil && type != "serverPartialFail", type: type) // the one error that leaves changes behind (RFC 8620 section 3.6.2)
     }
     static let maybeSent = JMAPError("The connection to the server failed while sending, so your message may have been sent. Check Sent before trying again.")
+}
+
+extension Error {
+    /// Trying again later can fix it: no signal, or a server that is busy or down. Not a bad certificate, login or request.
+    var isTemporary: Bool {
+        if let error = self as? URLError {
+            return [.timedOut, .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                    .dataNotAllowed, .internationalRoamingOff, .callIsActive].contains(error.code)
+        }
+        guard let error = self as? JMAPError else { return false }
+        return error.type == "serverUnavailable" || error.type == "rateLimit"
+            || [429, 502, 503, 504].contains(error.status) || 520...524 ~= error.status // Cloudflare's own for a server that is down
+    }
 }
 
 // MARK: Client
@@ -211,8 +225,10 @@ struct JMAP {
         case 401, 403: throw JMAPError("The server rejected your credentials.", refused: true)
         default:
             let problem = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            throw JMAPError(problem?["detail"] as? String ?? "Server returned HTTP \(response.statusCode).",
-                            refused: 400..<500 ~= response.statusCode)
+            var error = JMAPError(problem?["detail"] as? String ?? "Server returned HTTP \(response.statusCode).",
+                                  refused: 400..<500 ~= response.statusCode)
+            error.status = response.statusCode
+            throw error
         }
     }
 
@@ -221,9 +237,10 @@ struct JMAP {
     /// Sends method calls, each naming its account if it has one, in one request. Results are read back by call index.
     // ponytail: never splits a request. RFC 8620 suggests servers take at least 16 calls, and `emails` makes two per
     // account, so read maxCallsInRequest and send in chunks if a login ever has more than 8.
-    private func call(_ calls: [(name: String, account: String?, arguments: [String: Any])], using extra: [String] = []) async throws -> Results {
+    private func call(_ calls: [(name: String, account: String?, arguments: [String: Any])], using extra: [String] = [], ahead: Bool = false) async throws -> Results {
         var request = URLRequest(url: apiURL)
         request.httpMethod = "POST"
+        request.allowsConstrainedNetworkAccess = !ahead // Low Data Mode
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -329,15 +346,40 @@ struct JMAP {
     }
 
     func email(_ id: Email.ID) async throws -> Email {
-        let list: [Email] = try await call([("Email/get", id.account, [
-            "ids": [id.email],
+        guard let email = try await full([id]).first else { throw JMAPError("This message no longer exists.") }
+        return email
+    }
+
+    /// Messages with their text. `ahead` is for before anyone asked for them.
+    func full(_ ids: [Email.ID], ahead: Bool = false) async throws -> [Email] {
+        let accounts = Dictionary(grouping: ids, by: \.account).map { (id: $0, emails: $1.map(\.email)) }
+        let results = try await call(accounts.map { ("Email/get", $0.id, [
+            "ids": $0.emails,
             "properties": Email.listProperties + ["htmlBody", "textBody", "attachments", "bodyValues"],
             "bodyProperties": ["partId", "blobId", "name", "type", "cid"],
             "fetchHTMLBodyValues": true, "fetchTextBodyValues": true,
-        ])]).list(0)
-        guard var email = list.first else { throw JMAPError("This message no longer exists.") }
-        email.accountId = id.account
-        return email
+        ]) }, ahead: ahead)
+        return try accounts.enumerated().flatMap { index, account in
+            var list: [Email] = try results.list(index)
+            for i in list.indices { list[i].accountId = account.id }
+            return list
+        }
+    }
+
+    /// Which of these messages the mail server found to really come from the address they show. Asked for on its own,
+    /// so a server that can't answer costs nothing but the logos.
+    func genuine(_ ids: [Email.ID]) async throws -> Set<Email.ID> {
+        let accounts = Dictionary(grouping: ids, by: \.account).map { (id: $0, emails: $1.map(\.email)) }
+        let header = "header:Authentication-Results:asRaw:all"
+        let results = try await call(accounts.map { ("Email/get", $0.id, ["ids": $0.emails, "properties": ["id", header]]) })
+        return Set(try accounts.enumerated().flatMap { index, account in
+            (try results.raw(index)["list"] as? [[String: Any]] ?? []).compactMap { email in
+                // The topmost is the one our own server added last; the sender can have written the others.
+                guard let id = email["id"] as? String, let first = (email[header] as? [String])?.first,
+                      Sender.passes(first) else { return nil }
+                return Email.ID(account: account.id, email: id)
+            }
+        })
     }
 
     func data(_ part: Part, account: String, name: String = "attachment") async throws -> Data {
@@ -551,16 +593,22 @@ struct Snapshot: Codable {
     let mailboxes: [String: [Mailbox]]
     private let identityAccounts: [String], emailAccounts: [String] // their own JSON leaves the account out
     private let savedIdentities: [Identity], savedEmails: [Email]
+    private let savedGenuine: [[String]]? // missing in a snapshot from before build 13
 
-    init(_ jmap: JMAP, mailboxes: [String: [Mailbox]], identities: [Identity], emails: [Email]) {
+    init(_ jmap: JMAP, mailboxes: [String: [Mailbox]], identities: [Identity], emails: [Email], genuine: Set<Email.ID> = []) {
         session = jmap.session; sessionURL = jmap.sessionURL
         self.mailboxes = mailboxes
         savedIdentities = identities; identityAccounts = identities.map(\.accountId)
         savedEmails = Array(emails.prefix(50)); emailAccounts = savedEmails.map(\.accountId)
+        savedGenuine = savedEmails.map(\.id).filter(genuine.contains).map { [$0.account, $0.email] }
     }
 
     var identities: [Identity] { zip(savedIdentities, identityAccounts).map { var item = $0; item.accountId = $1; return item } }
     var emails: [Email] { zip(savedEmails, emailAccounts).map { var item = $0; item.accountId = $1; return item } }
+
+    var genuine: Set<Email.ID> {
+        Set((savedGenuine ?? []).filter { $0.count == 2 }.map { Email.ID(account: $0[0], email: $0[1]) })
+    }
 
     /// In Caches: never backed up, and losing it only costs one slow start.
     static let file = URL.cachesDirectory.appending(path: "start.json")
@@ -568,6 +616,43 @@ struct Snapshot: Codable {
     static func delete() { try? FileManager.default.removeItem(at: file) }
     func save() { // unreadable while the phone is locked; a save then fails and the older copy stays
         try? JSONEncoder().encode(self).write(to: Self.file, options: [.atomic, .completeFileProtection])
+    }
+}
+
+/// The text of messages likely to be opened next, one file each. A message's text never changes (RFC 8621 section 4),
+/// only its keywords and mailboxes, and those come from the list. In Caches, like the snapshot.
+enum SavedMail {
+    static var folder = URL.cachesDirectory.appending(path: "Mail")
+    static var protection: Data.WritingOptions = .completeFileProtection // the check turns it off, to run on a locked Mac
+
+    /// Ids come from the server, so nothing but the characters RFC 8620 section 1.2 allows may end up in a path.
+    private static func file(_ id: Email.ID) -> URL? {
+        let safe = [id.account, id.email].allSatisfy { $0.wholeMatch(of: /[A-Za-z0-9_-]{1,255}/) != nil }
+        return safe ? folder.appending(path: id.account).appending(path: id.email) : nil
+    }
+
+    static func has(_ id: Email.ID) -> Bool { file(id).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+
+    static func load(_ id: Email.ID) -> Email? {
+        guard let file = file(id), var email = try? JSONDecoder().decode(Email.self, from: Data(contentsOf: file)) else { return nil }
+        email.accountId = id.account
+        return email
+    }
+
+    static func save(_ email: Email) {
+        guard let file = file(email.id) else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(email).write(to: file, options: [.atomic, protection])
+    }
+
+    static func deleteAll(except ids: Set<Email.ID> = []) {
+        if ids.isEmpty { try? FileManager.default.removeItem(at: folder); return }
+        for account in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            for email in (try? FileManager.default.contentsOfDirectory(atPath: folder.appending(path: account).path)) ?? []
+            where !ids.contains(Email.ID(account: account, email: email)) {
+                try? FileManager.default.removeItem(at: folder.appending(path: account).appending(path: email))
+            }
+        }
     }
 }
 
@@ -585,6 +670,60 @@ private nonisolated final class SameHostAuth: NSObject, URLSessionTaskDelegate {
         request.setValue(same ? task.originalRequest?.value(forHTTPHeaderField: "Authorization") : nil,
                          forHTTPHeaderField: "Authorization")
         return request
+    }
+}
+
+// MARK: Senders
+
+/// What an avatar is made from.
+enum Sender {
+    /// Whether an Authentication-Results header (RFC 8601) says DMARC passed: the domain in From is the real one.
+    static func passes(_ header: String) -> Bool {
+        // Comments and quoted text can hold what the sender wrote.
+        let plain = header.replacing(/"(\\.|[^"\\])*"/, with: "").replacing(/\([^()]*\)/, with: "")
+        return plain.split(separator: ";").dropFirst().contains {
+            $0.lowercased().split(whereSeparator: \.isWhitespace).first == "dmarc=pass"
+        }
+    }
+
+    /// Where to look for the logo of an address: its domain, then the ones above it. Empty for personal mail.
+    static func domains(_ address: String) -> [String] {
+        guard let at = address.lastIndex(of: "@") else { return [] }
+        let domain = address[address.index(after: at)...].lowercased()
+        let labels = domain.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        // It ends up in an address to load and in a file name, so nothing but a plain public domain name.
+        guard labels.count > 1, domain.count < 254, labels.allSatisfy({ $0.wholeMatch(of: /[a-z0-9_-]{1,63}/) != nil }),
+              labels.last!.contains(where: \.isLetter), !["local", "internal", "localhost"].contains(labels.last!),
+              !personal.contains(domain) else { return [] }
+        // ponytail: no public suffix list, only the usual "com.vn" and "co.uk" kind. A rarer one costs a useless lookup.
+        let shared = labels.last!.count == 2 && ["com", "co", "net", "org", "gov", "edu", "ac"].contains(labels[labels.count - 2])
+        return (shared ? [3] : [3, 2]).filter { $0 < labels.count }.reduce(into: [domain]) { $0.append(labels.suffix($1).joined(separator: ".")) }
+    }
+
+    /// Everyone's mail, so the provider's logo would say nothing about the sender.
+    private static let personal: Set = ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+        "yahoo.com", "yahoo.com.vn", "ymail.com", "icloud.com", "me.com", "mac.com", "aol.com", "proton.me", "protonmail.com",
+        "gmx.com", "gmx.net", "gmx.de", "web.de", "mail.ru", "yandex.ru", "yandex.com", "qq.com", "163.com", "126.com",
+        "zoho.com", "fastmail.com", "hey.com", "tutanota.com"]
+
+    /// The first letters of the first and last word, or of the only one.
+    static func initials(_ name: String) -> String {
+        let words = name.split(separator: "@").first.map { $0.split(whereSeparator: \.isWhitespace) } ?? []
+        let letters = words.compactMap { $0.first { $0.isLetter || $0.isNumber } == $0.first ? $0.first : nil }
+        return String([letters.first, letters.count > 1 ? letters.last : nil].compactMap(\.self)).uppercased()
+    }
+
+    /// The same for an address every time, unlike `hashValue`.
+    static func color(_ address: String, of count: Int) -> Int {
+        Int(address.lowercased().utf8.reduce(UInt32(5381)) { $0 &* 33 &+ UInt32($1) } % UInt32(count))
+    }
+
+    /// The logo in a BIMI record, the setting with which a domain names its official one.
+    static func logo(bimi record: String) -> URL? {
+        let tags = record.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard tags.first?.lowercased() == "v=bimi1", let tag = tags.first(where: { $0.lowercased().hasPrefix("l=") }),
+              let url = URL(string: tag.dropFirst(2).trimmingCharacters(in: .whitespaces)), url.scheme == "https" else { return nil }
+        return url
     }
 }
 

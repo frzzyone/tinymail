@@ -8,7 +8,7 @@ configFiles: {Debug: Local.xcconfig, Release: Local.xcconfig} # yours, not in gi
 settings:
   SWIFT_VERSION: "6.0"
   SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
-  CURRENT_PROJECT_VERSION: 9 # each upload to TestFlight needs a higher one
+  CURRENT_PROJECT_VERSION: 13 # each upload to TestFlight needs a higher one
 targets:
   TinyMail:
     type: application
@@ -27,6 +27,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false # only iOS's own HTTPS and Keychain
         PushRelay: $(PUSH_RELAY)
+        NSContactsUsageDescription: Shows your contacts' photos next to their mail. They stay on this device.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

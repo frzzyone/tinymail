@@ -34,7 +34,7 @@ struct LoginView: View {
         busy = true
         account.secret = account.secret.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
-            await store.attempt { try await store.connect(account) }
+            do { try await store.connect(account) } catch { store.error = error.localizedDescription }
             busy = false
         }
     }
@@ -44,6 +44,7 @@ struct LoginView: View {
 struct ConnectingView: View {
     @Environment(Store.self) private var store
     @State private var failure: String?
+    @State private var isTemporary = false
 
     var body: some View {
         if let failure {
@@ -53,10 +54,11 @@ struct ConnectingView: View {
                 Button("Try Again") { self.failure = nil }.buttonStyle(.borderedProminent)
                 Button("Sign Out", role: .destructive) { store.signOut() }
             }
+            .task { if isTemporary, (try? await Task.sleep(for: .seconds(10))) != nil { self.failure = nil } }
         } else {
             ProgressView().task {
                 guard !store.restore(), let account = store.account else { return }
-                do { try await store.connect(account) } catch { failure = error.localizedDescription }
+                do { try await store.connect(account) } catch { isTemporary = error.isTemporary; failure = error.localizedDescription }
             }
         }
     }
@@ -84,6 +86,7 @@ struct MailView: View {
             await store.refresh()
         }
         .task(id: store.emailID) { await store.openSelected() }
+        .task(id: store.isOffline) { while store.isOffline, (try? await Task.sleep(for: .seconds(10))) != nil { await store.refresh() } }
         .sheet(item: $store.draft) { ComposeView(draft: $0) }
     }
 }
@@ -161,6 +164,9 @@ struct MessageList: View {
     var body: some View {
         @Bindable var store = store
         List(selection: $store.emailID) {
+            if store.isOffline, !store.emails.isEmpty {
+                OfflineLabel()
+            }
             ForEach(store.emails) { email in
                 MessageRow(email: email)
                     .swipeActions(edge: .leading) {
@@ -178,7 +184,7 @@ struct MessageList: View {
                         }
                     }
             }
-            if !store.list.reachedEnd {
+            if !store.list.reachedEnd, !store.isOffline {
                 ProgressView().frame(maxWidth: .infinity)
                     .task(id: store.list.next.map(\.after)) { await store.loadMore() }
             }
@@ -186,7 +192,8 @@ struct MessageList: View {
         .listStyle(.plain)
         .overlay {
             if store.emails.isEmpty, store.list.reachedEnd {
-                if store.isLoading { ProgressView() }
+                if store.isOffline { OfflineLabel() }
+                else if store.isLoading { ProgressView() }
                 else if !store.query.search.isEmpty { ContentUnavailableView.search(text: store.query.search) }
                 else { ContentUnavailableView("No messages", systemImage: "tray") }
             }
@@ -202,23 +209,43 @@ struct MessageList: View {
     }
 }
 
+/// Shown instead of an alert, since the app keeps trying by itself.
+struct OfflineLabel: View {
+    var body: some View {
+        Label("Can't reach the server. Trying again…", systemImage: "wifi.exclamationmark")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
 struct MessageRow: View {
     let email: Email
     @Environment(Store.self) private var store
 
+    private var isMine: Bool {
+        let sender = email.from?.first?.email.lowercased()
+        return email.to?.isEmpty == false && store.identities(of: email.accountId).contains { $0.email.lowercased() == sender }
+    }
+
     /// Who the message is with: the recipients when I sent it, otherwise the sender.
     private var who: String {
-        let sender = email.from?.first
-        if let to = email.to, !to.isEmpty, store.identities(of: email.accountId).contains(where: { $0.email.lowercased() == sender?.email.lowercased() }) {
-            return "To: " + to.map(\.display).joined(separator: ", ")
-        }
-        return sender?.display ?? "(No sender)"
+        if isMine, let to = email.to { return "To: " + to.map(\.display).joined(separator: ", ") }
+        return email.from?.first?.display ?? "(No sender)"
     }
 
     var body: some View {
+        HStack(spacing: 12) {
+            // What I sent says nothing about whether its recipient is genuine, but I chose the address.
+            Avatar(address: (isMine ? email.to : email.from)?.first, isUnread: email.isUnread,
+                   showsLogo: !store.isSpam(email) && (isMine || store.genuine.contains(email.id)))
+            text
+        }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var text: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                if email.isUnread { Circle().fill(.blue).frame(width: 8, height: 8).accessibilityLabel("Unread") }
                 Text(who).font(.headline).fontWeight(email.isUnread ? .bold : .regular)
                 Spacer()
                 if email.isFlagged { Image(systemName: "flag.fill").foregroundStyle(.orange).accessibilityLabel("Flagged") }
@@ -235,7 +262,6 @@ struct MessageRow: View {
             }
         }
         .lineLimit(1)
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -256,6 +282,7 @@ struct Reader: View {
         Group {
             if let email {
                 VStack(spacing: 0) {
+                    if store.isOffline { OfflineLabel().padding(.top, 8) }
                     header(email)
                     Divider()
                     // Remote images tell the sender the mail was opened. Spammers shouldn't learn that.
@@ -266,7 +293,7 @@ struct Reader: View {
                     .ignoresSafeArea(edges: .bottom)
                     .overlay(alignment: .bottom) { buttons(email, current ?? email) }
                 }
-            } else { ProgressView() }
+            } else if store.isOffline { OfflineLabel() } else { ProgressView() }
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if let email, let current { actions(email, current) } }
@@ -305,7 +332,7 @@ struct Reader: View {
                     HStack {
                         ForEach(email.listedFiles, id: \.self) { file in
                             Button(file.name ?? "Attachment", systemImage: "paperclip") {
-                                Task { await store.attempt { preview = try await store.jmap?.download(file, account: email.accountId) } }
+                                Task { await store.persist("download") { preview = try await store.jmap?.download(file, account: email.accountId) } }
                             }
                         }
                     }
@@ -517,6 +544,7 @@ struct ComposeView: View {
     @State private var to: String
     @State private var cc: String
     @State private var sending = false
+    @State private var unsent = false
     @State private var error: String?
     @State private var confirmDiscard = false
     private let original: [String]
@@ -553,6 +581,7 @@ struct ComposeView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if unsent { Label("Can't reach the server. Your message is kept. Tap Send to try again.", systemImage: "wifi.exclamationmark").font(.footnote) }
                 Group {
                     field("To", $to)
                     field("Cc", $cc)
@@ -606,13 +635,17 @@ struct ComposeView: View {
     }
 
     private func send() {
-        sending = true; keep()
+        sending = true; unsent = false; keep()
         Task {
             do {
                 draft.to = try Address.parse(to)
                 draft.cc = try Address.parse(cc)
                 try await store.send(draft)
-            } catch { self.error = error.localizedDescription; sending = false; keep() }
+            } catch {
+                // Only when it surely hasn't gone out: `send` reports anything less certain as maybeSent.
+                if error.isTemporary { unsent = true } else { self.error = error.localizedDescription }
+                sending = false; keep()
+            }
         }
     }
 }
