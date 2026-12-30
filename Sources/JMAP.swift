@@ -138,6 +138,7 @@ struct JMAP {
     private let authorization, downloadTemplate: String
     let apiURL, sessionURL: URL
     let session: Data // as the server sent it
+    private let maxChanges: Int // in one Email/set
     private let state: String?
     private let latest = Latest()
     private final class Latest { var state: String? }
@@ -172,10 +173,12 @@ struct JMAP {
                 let accountCapabilities: [String: Ignored]
             }
             struct Ignored: Decodable { init(from decoder: Decoder) {} }
+            struct Limits: Decodable { let maxObjectsInSet: Int? }
             let apiUrl, downloadUrl: String
             let state: String?
             let primaryAccounts: [String: String]
             let accounts: [String: Account]
+            let capabilities: [String: Limits]?
         }
         // The session says where the credentials go next, so it must come from the server the user named.
         guard finalURL.origin == start.origin else {
@@ -193,6 +196,7 @@ struct JMAP {
         }
         self.authorization = authorization
         self.session = data
+        maxChanges = max(1, session.capabilities?[Self.core]?.maxObjectsInSet ?? 500) // what RFC 8620 suggests as the least
         state = session.state
         sessionURL = finalURL
         primaryAccountId = account
@@ -412,14 +416,21 @@ struct JMAP {
 
     // MARK: Writing
 
-    /// Applies a JMAP patch, e.g. `["keywords/$seen": true]`. Returns that account's fresh mailboxes for unread counts.
-    func update(_ id: Email.ID, _ patch: [String: Any]) async throws -> [Mailbox] {
-        let results = try await call([("Email/set", id.account, ["update": [id.email: patch]]),
-                                      ("Mailbox/get", id.account, ["ids": NSNull()])])
-        if let failed = try results.raw(0)["notUpdated"] as? [String: [String: Any]], let error = failed[id.email] {
-            throw JMAPError(error)
+    /// Applies JMAP patches, e.g. `["keywords/$seen": true]`, by email id. Returns the account's fresh mailboxes for unread counts,
+    /// and why emails were refused. Throws only what trying again later can fix; what was done by then may be repeated.
+    func update(in account: String, _ patches: [String: [String: Any]]) async throws -> (mailboxes: [Mailbox]?, refused: [String: any Error]) {
+        var mailboxes: [Mailbox]?, refused: [String: any Error] = [:]
+        let ids = Array(patches.keys)
+        for start in stride(from: 0, to: ids.count, by: maxChanges) {
+            let some = ids[start..<min(start + maxChanges, ids.count)]
+            do {
+                let results = try await call([("Email/set", account, ["update": patches.filter { some.contains($0.key) }]),
+                                              ("Mailbox/get", account, ["ids": NSNull()])])
+                for (id, error) in try results.raw(0)["notUpdated"] as? [String: [String: Any]] ?? [:] { refused[id] = JMAPError(error) }
+                mailboxes = try results.list(1)
+            } catch where !error.isTemporary { for id in some { refused[id] = error } }
         }
-        return try results.list(1)
+        return (mailboxes, refused)
     }
 
     /// Creates the message in Drafts, submits it, and has the server move it to Sent on success.
@@ -673,6 +684,45 @@ private nonisolated final class SameHostAuth: NSObject, URLSessionTaskDelegate {
     }
 }
 
+// MARK: The list
+
+/// Narrows the list down, in the whole mailbox: the server does the looking.
+enum MailFilter: String, CaseIterable {
+    case unread = "Unread", flagged = "Flagged", attachment = "Has Attachment"
+
+    /// Goes into a FilterCondition (RFC 8621 section 4.4.1), where everything has to match.
+    var condition: [String: Any] {
+        switch self {
+        case .unread: ["notKeyword": "$seen"]
+        case .flagged: ["hasKeyword": "$flagged"]
+        case .attachment: ["hasAttachment": true]
+        }
+    }
+}
+
+extension Date {
+    /// "5 min ago", then the time today, "Yesterday", the weekday for a week, and the date.
+    func inList(now: Date = .now, calendar: Calendar = .current, locale: Locale = .current) -> String {
+        let age = now.timeIntervalSince(self)
+        let relative = RelativeDateTimeFormatter()
+        relative.locale = locale; relative.calendar = calendar
+        relative.dateTimeStyle = .named; relative.unitsStyle = .short; relative.formattingContext = .beginningOfSentence
+        if abs(age) < 60 { return relative.localizedString(from: DateComponents(second: 0)) } // a server's clock can be a little ahead
+        if 60..<3600 ~= age { return relative.localizedString(from: DateComponents(minute: -Int(age / 60))) }
+        var style = FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: self), to: calendar.startOfDay(for: now)).day ?? 0
+        switch days {
+        case 0: style = style.hour().minute()
+        case 1: return relative.localizedString(from: DateComponents(day: -1))
+        case 2..<7: style = style.weekday(.wide)
+        default:
+            style = style.day().month()
+            if !calendar.isDate(self, equalTo: now, toGranularity: .year) { style = style.year() }
+        }
+        return formatted(style)
+    }
+}
+
 // MARK: Senders
 
 /// What an avatar is made from.
@@ -783,7 +833,7 @@ extension Email {
         """
     }
 
-    private var plainText: String {
+    var plainText: String {
         (textBody ?? []).compactMap { part in
             guard let text = part.partId.flatMap({ bodyValues?[$0]?.value }) else { return nil }
             return part.type == "text/html" ? text.htmlStripped : text

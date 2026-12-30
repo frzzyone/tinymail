@@ -11,6 +11,7 @@ import os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, TOKEN, ACCT = 8765, "test-token", "a1"
+MAX_SET = 2  # changes in one Email/set; low, so that the app has to split them
 CORE, MAIL, SUB = ("urn:ietf:params:jmap:" + x for x in ("core", "mail", "submission"))
 ME = {"name": "Test User", "email": "me@example.com"}
 
@@ -123,6 +124,8 @@ def draft_error(e):
 
 
 def email_set(a, created):
+    if sum(len(a.get(k, [])) for k in ("create", "update", "destroy")) > MAX_SET:
+        raise ValueError("requestTooLarge")
     out = {"created": {}, "notCreated": {}, "updated": {}, "notUpdated": {}, "destroyed": []}
     for cid, e in a.get("create", {}).items():
         if problem := draft_error(e):
@@ -138,7 +141,9 @@ def email_set(a, created):
         created[cid] = eid
         out["created"][cid] = {"id": eid}
     for eid, changes in a.get("update", {}).items():
-        if eid in emails:
+        if "keywords/refuse" in changes:  # test only
+            out["notUpdated"][eid] = {"type": "forbidden"}
+        elif eid in emails:
             patch(emails[eid], changes)
             out["updated"][eid] = None
         else:
@@ -170,6 +175,8 @@ def query(a):
     hits = [e for e in emails.values()
             if ("inMailbox" not in f or f["inMailbox"] in e["mailboxIds"])
             and ("notKeyword" not in f or f["notKeyword"] not in e["keywords"])
+            and ("hasKeyword" not in f or f["hasKeyword"] in e["keywords"])
+            and ("hasAttachment" not in f or f["hasAttachment"] == e["hasAttachment"])
             and ("text" not in f or f["text"].lower() in json.dumps(e).lower())]
     ids = [e["id"] for e in sorted(hits, key=lambda e: e["receivedAt"], reverse=True)]
     start = a.get("position", 0)
@@ -296,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {
                 "state": str(state),
                 "apiUrl": f"{base}/jmap/api", "downloadUrl": base + "/dl/{accountId}/{blobId}/{name}?type={type}",
-                "primaryAccounts": {MAIL: ACCT, SUB: ACCT}, "capabilities": {CORE: {}, MAIL: {}, SUB: {}},
+                "primaryAccounts": {MAIL: ACCT, SUB: ACCT}, "capabilities": {CORE: {"maxObjectsInSet": MAX_SET}, MAIL: {}, SUB: {}},
                 "accounts": {ACCT: {"name": ME["email"], "accountCapabilities": {MAIL: {}, SUB: {}}},
                              "a2": {"name": "team@example.com", "accountCapabilities": {MAIL: {}}}}})
         parts = self.path.split("/")

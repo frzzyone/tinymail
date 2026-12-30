@@ -33,15 +33,17 @@ struct Avatar: View {
         .task(id: "\(showsLogo) \(email)") { await Avatars.shared.load(email, logo: showsLogo) }
     }
 
-    /// The app icon's green.
     private var ring: Color {
-        if isUnread { return Color(hex: colorScheme == .dark ? 0x4DB89E : 0x2F7D6B) }
-        return Color(white: colorScheme == .dark ? 0.27 : 0.82)
+        if isUnread { return .icon(colorScheme) }
+        return Color(white: colorScheme == .dark ? 0.15 : 0.91)
     }
 }
 
-private extension Color {
-    init(hex: Int) {
+extension Color {
+    /// The app icon's green, lighter where the icon's own would be dull on black.
+    static func icon(_ scheme: ColorScheme) -> Color { Color(hex: scheme == .dark ? 0x4DB89E : 0x2F7D6B) }
+
+    fileprivate init(hex: Int) {
         self.init(red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255)
     }
 }

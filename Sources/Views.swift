@@ -69,12 +69,16 @@ struct ConnectingView: View {
 struct MailView: View {
     @Environment(Store.self) private var store
     @State private var column = NavigationSplitViewColumn.content
+    @Environment(\.horizontalSizeClass) private var width
 
     var body: some View {
         @Bindable var store = store
-        NavigationSplitView(preferredCompactColumn: $column) { MailboxList() } content: { MessageList() } detail: {
+        NavigationSplitView(preferredCompactColumn: $column) { MailboxList() } content: { MessageList(isAlone: width == .compact) } detail: {
             if let id = store.emailID { Reader(email: store.opened?.id == id ? store.opened : nil).id(id) }
-            else { ContentUnavailableView("No message selected", systemImage: "envelope") }
+            else {
+                ContentUnavailableView("No message selected", systemImage: "envelope")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).overlay(alignment: .bottom) { UndoLabel() }
+            }
         }
         // Loading lives here, not on the columns: on iPhone a column's own .task doesn't run again for the second
         // message opened, and does run again (losing the scroll position) each time you come back to the list.
@@ -159,28 +163,41 @@ extension Mailbox {
 }
 
 struct MessageList: View {
+    let isAlone: Bool // not beside the open message
     @Environment(Store.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+    /// Hold an avatar to start picking emails to act on together. Not the list's own edit mode, which moves the rows aside.
+    @State private var picked: Set<Email.ID> = []
+    /// Those still in the list.
+    private var chosen: [Email] { picked.isEmpty ? [] : store.emails.filter { picked.contains($0.id) } }
 
     var body: some View {
         @Bindable var store = store
+        let chosen = chosen, isPicking = !chosen.isEmpty
         List(selection: $store.emailID) {
-            if store.isOffline, !store.emails.isEmpty {
-                OfflineLabel()
-            }
             ForEach(store.emails) { email in
-                MessageRow(email: email)
+                let isPicked = picked.contains(email.id)
+                MessageRow(email: email, isPicked: isPicked) { picked.insert(email.id) }
+                    .contentShape(Rectangle().inset(by: -20)) // the whole row, with its margins
+                    .gesture(TapGesture().onEnded { picked.formSymmetricDifference([email.id]) }, isEnabled: isPicking)
+                    .selectionDisabled(isPicking)
+                    .listRowBackground(isPicked ? Color.icon(colorScheme).opacity(0.13) : nil)
+                    .accessibilityAddTraits(isPicked ? .isSelected : [])
+                    .accessibilityAction(named: isPicked ? "Deselect" : "Select") { picked.formSymmetricDifference([email.id]) }
                     .swipeActions(edge: .leading) {
-                        Button(email.isUnread ? "Read" : "Unread", systemImage: email.isUnread ? "envelope.open" : "envelope.badge") {
-                            Task { await store.set("$seen", email.isUnread, for: email) }
-                        }.tint(.blue)
-                    }
-                    // Tinted, not role: .destructive, which would drop the row before the server agrees.
-                    .swipeActions(edge: .trailing) {
-                        if store.canTrash(email) {
-                            Button("Delete", systemImage: "trash") { Task { await store.trash(email) } }.tint(.red)
+                        if !isPicking {
+                            Button(email.isUnread ? "Read" : "Unread", systemImage: email.isUnread ? "envelope.open" : "envelope.badge") {
+                                Task { await store.setRead(email, email.isUnread) }
+                            }.tint(.blue)
                         }
-                        if store.canArchive(email) {
-                            Button("Archive", systemImage: "archivebox") { Task { await store.archive(email) } }.tint(.purple)
+                    }
+                    // Tinted, not role: .destructive, which would drop the row for good even if the server refuses.
+                    .swipeActions(edge: .trailing) {
+                        if store.canTrash(email), !isPicking {
+                            Button("Delete", systemImage: "trash") { store.trash([email]) }.tint(.red)
+                        }
+                        if store.canArchive(email), !isPicking {
+                            Button("Archive", systemImage: "archivebox") { store.archive([email]) }.tint(.purple)
                         }
                     }
             }
@@ -189,23 +206,111 @@ struct MessageList: View {
                     .task(id: store.list.next.map(\.after)) { await store.loadMore() }
             }
         }
+        .id(store.filter) // starts at the top again
         .listStyle(.plain)
+        .contentMargins(.bottom, (store.isOffline ? OfflineLabel.floating : 0) + (isPicking ? 56 : 0), for: .scrollContent)
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if store.isOffline, !store.emails.isEmpty { OfflineLabel().float() }
+                if isAlone { UndoLabel() }
+                if isPicking { buttons(chosen) }
+            }
+        }
+        .sensoryFeedback(.selection, trigger: picked)
+        .onChange(of: store.query) { picked = [] }
+        .onChange(of: store.emailID) { if store.emailID != nil { picked = [] } } // a notification was tapped
         .overlay {
             if store.emails.isEmpty, store.list.reachedEnd {
-                if store.isOffline { OfflineLabel() }
+                if store.isOffline { OfflineLabel().foregroundStyle(.secondary) }
                 else if store.isLoading { ProgressView() }
                 else if !store.query.search.isEmpty { ContentUnavailableView.search(text: store.query.search) }
-                else { ContentUnavailableView("No messages", systemImage: "tray") }
+                else { ContentUnavailableView(store.filter?.none ?? "No messages", systemImage: store.filter?.icon ?? "tray") }
             }
         }
-        .navigationTitle(store.showsAllInboxes ? "All Inboxes" : store.mailboxes.first { $0.id == store.mailboxID }?.name ?? "Mail")
-        .searchable(text: $store.search, prompt: "Search all mail")
+        .navigationTitle(isPicking ? "\(chosen.count) selected" : store.showsAllInboxes ? "All Inboxes" : store.mailboxes.first { $0.id == store.mailboxID }?.name ?? "Mail")
+        .modifier(Subtitle(text: store.filter?.only))
+        // Behind the list, so it can go away without making the list anew. Only where it is at the bottom: above the rows, they would move up.
+        .background {
+            if #available(iOS 26, *), isPicking, isAlone {} else { Color.clear.searchable(text: $store.search, prompt: "Search all mail") }
+        }
+        .navigationBarBackButtonHidden(isPicking)
         .refreshable { await store.refresh() }
         .toolbar {
-            if let identity = store.defaultIdentity {
-                Button("Compose", systemImage: "square.and.pencil") { store.draft = Draft(from: identity) }
+            if isPicking {
+                ToolbarItem(placement: .topBarLeading) { Button("Cancel", systemImage: "xmark") { picked = [] } }
+                ToolbarItem(placement: .primaryAction) { Button("Select All") { picked = Set(store.emails.map(\.id)) } }
+            } else {
+                ToolbarItem(placement: .primaryAction) { filterMenu }
+                if #available(iOS 26, *) { ToolbarSpacer(.fixed, placement: .primaryAction) } // two circles, not one capsule
+                if let identity = store.defaultIdentity {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Compose", systemImage: "square.and.pencil") { store.draft = Draft(from: identity) }
+                    }
+                }
             }
         }
+    }
+
+    /// What can be done with the picked emails. Those that can't be archived or deleted stay picked, to show that nothing happened to them.
+    private func buttons(_ chosen: [Email]) -> some View {
+        let flags = chosen.contains { !$0.isFlagged }, reads = chosen.contains(where: \.isUnread)
+        return HStack {
+            if chosen.contains(where: store.canArchive) {
+                HoldButton("Archive", "archivebox") { store.archive(chosen); picked.subtract(chosen.filter(store.canArchive).map(\.id)) }
+                Spacer()
+            }
+            if chosen.contains(where: store.canTrash) {
+                HoldButton("Delete", "trash") { store.trash(chosen); picked.subtract(chosen.filter(store.canTrash).map(\.id)) }
+                Spacer()
+            }
+            HoldButton(flags ? "Flag" : "Unflag", flags ? "flag" : "flag.slash") { store.flag(chosen.filter { $0.isFlagged != flags }, flags); picked = [] }
+            Spacer()
+            HoldButton(reads ? "Mark as Read" : "Mark as Unread", reads ? "envelope.open" : "envelope.badge") { store.markRead(chosen, reads); picked = [] }
+        }
+        .padding(.horizontal, 28)
+    }
+
+    @ViewBuilder private var filterMenu: some View {
+        let menu = Menu(store.filter.map { "Filter: \($0.rawValue)" } ?? "Filter", systemImage: "line.3.horizontal.decrease") {
+            ForEach(MailFilter.allCases, id: \.self) { filter in
+                Toggle(filter.rawValue, systemImage: filter.icon,
+                       isOn: Binding { store.filter == filter } set: { store.filter = $0 ? filter : nil })
+            }
+        }
+        .tint(store.filter == nil ? nil : .icon(colorScheme))
+        if #available(iOS 26, *) { menu } else { menu.symbolVariant(store.filter == nil ? .none : .circle.fill) }
+    }
+}
+
+private extension MailFilter {
+    var icon: String {
+        switch self {
+        case .unread: "envelope.badge"
+        case .flagged: "flag"
+        case .attachment: "paperclip"
+        }
+    }
+    var only: String {
+        switch self {
+        case .unread: "Unread only"
+        case .flagged: "Flagged only"
+        case .attachment: "With attachments only"
+        }
+    }
+    var none: String {
+        switch self {
+        case .unread: "No unread messages"
+        case .flagged: "No flagged messages"
+        case .attachment: "No messages with attachments"
+        }
+    }
+}
+
+/// Under the title. Before iOS 26 there is no such place, and the filled button has to do.
+private struct Subtitle: ViewModifier {
+    let text: String?
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) { content.navigationSubtitle(text ?? "") } else { content }
     }
 }
 
@@ -213,13 +318,46 @@ struct MessageList: View {
 struct OfflineLabel: View {
     var body: some View {
         Label("Can't reach the server. Trying again…", systemImage: "wifi.exclamationmark")
-            .font(.footnote).foregroundStyle(.secondary)
+            .font(.footnote)
+    }
+
+    /// Over the mail, so nothing moves when it comes and goes, and taps go through it.
+    func float() -> some View {
+        padding(.horizontal, 14).padding(.vertical, 9).modifier(Glass(shape: .capsule)).padding(.bottom, 10).allowsHitTesting(false)
+    }
+    /// How much further the mail under it scrolls, to get clear of it.
+    static let floating: CGFloat = 48
+}
+
+/// Floats like the label above, for as long as the last change can be taken back.
+struct UndoLabel: View {
+    @Environment(Store.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let undo = store.undo {
+            HStack(spacing: 14) {
+                Label(undo.text, systemImage: undo.icon)
+                Button("Undo") { store.takeBack() }
+                    .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.icon(colorScheme))
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                    .background(Color.icon(colorScheme).opacity(0.16), in: .capsule)
+                    .contentShape(.capsule)
+            }
+            .font(.subheadline).lineLimit(1)
+            .padding(.leading, 16).padding([.trailing, .vertical], 7)
+            .modifier(Glass(shape: .capsule)).padding(.bottom, 10)
+            .transition(.opacity)
+        }
     }
 }
 
 struct MessageRow: View {
     let email: Email
+    let isPicked: Bool
+    let onHold: () -> Void // of the avatar
     @Environment(Store.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
 
     private var isMine: Bool {
         let sender = email.from?.first?.email.lowercased()
@@ -237,6 +375,15 @@ struct MessageRow: View {
             // What I sent says nothing about whether its recipient is genuine, but I chose the address.
             Avatar(address: (isMine ? email.to : email.from)?.first, isUnread: email.isUnread,
                    showsLogo: !store.isSpam(email) && (isMine || store.genuine.contains(email.id)))
+                .overlay {
+                    if isPicked {
+                        Circle().fill(Color.icon(colorScheme)).overlay {
+                            Image(systemName: "checkmark").font(.title3.bold()).foregroundStyle(colorScheme == .dark ? .black : .white)
+                        }
+                        .accessibilityHidden(true)
+                    }
+                }
+                .simultaneousGesture(LongPressGesture(minimumDuration: 0.35).onEnded { _ in onHold() }) // simultaneous, or a short tap would no longer open the message
             text
         }
         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
@@ -250,16 +397,12 @@ struct MessageRow: View {
                 Spacer()
                 if email.isFlagged { Image(systemName: "flag.fill").foregroundStyle(.orange).accessibilityLabel("Flagged") }
                 if email.hasAttachment { Image(systemName: "paperclip").accessibilityLabel("Has attachment") }
-                Text(email.receivedAt, format: Calendar.current.isDateInToday(email.receivedAt)
-                     ? .dateTime.hour().minute() : .dateTime.day().month())
+                TimelineView(.everyMinute) { Text(email.receivedAt.inList(now: max($0.date, .now))) }
             }
             .font(.subheadline)
             .foregroundStyle(.primary)
             Text(email.title).font(.subheadline)
             Text(email.preview.replacing("\n", with: " ")).font(.subheadline).foregroundStyle(.secondary)
-            if store.showsAllInboxes, let account = store.jmap?.accounts.first(where: { $0.id == email.accountId }) {
-                Text(account.name).font(.caption).foregroundStyle(.secondary)
-            }
         }
         .lineLimit(1)
     }
@@ -274,6 +417,8 @@ struct Reader: View {
     @State private var remoteImages = false // asked for by hand, in Spam
     @State private var expanded = false // the header's full addresses
     @State private var preview: URL?
+    @State private var showsAssistant = false
+    @State private var written: Draft? // by the assistant, opened once its sheet is gone
 
     /// The list's copy, when it has one, carries the current flags.
     private var current: Email? { store.emails.first { $0.id == email?.id } ?? email }
@@ -282,22 +427,31 @@ struct Reader: View {
         Group {
             if let email {
                 VStack(spacing: 0) {
-                    if store.isOffline { OfflineLabel().padding(.top, 8) }
                     header(email)
                     Divider()
                     // Remote images tell the sender the mail was opened. Spammers shouldn't learn that.
-                    MessageBody(html: email.page(remoteImages: remoteImages || !store.isSpam(email))) { key in
+                    MessageBody(html: email.page(remoteImages: remoteImages || !store.isSpam(email)),
+                                // The last lines can scroll clear of the buttons.
+                                bottom: 56 + (store.isOffline ? OfflineLabel.floating : 0)) { key in
                         guard let jmap = store.jmap, let part = email.image(key) else { throw URLError(.fileDoesNotExist) }
                         return (try await jmap.data(part, account: email.accountId), part.type)
                     }
                     .ignoresSafeArea(edges: .bottom)
                     .overlay(alignment: .bottom) { buttons(email, current ?? email) }
                 }
-            } else if store.isOffline { OfflineLabel() } else { ProgressView() }
+            } else {
+                Group { if store.isOffline { OfflineLabel().foregroundStyle(.secondary) } else { ProgressView() } }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).overlay(alignment: .bottom) { UndoLabel() }
+            }
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if let email, let current { actions(email, current) } }
         .quickLookPreview($preview)
+        .sheet(isPresented: $showsAssistant) { if let written { store.draft = written; self.written = nil } } content: {
+            if #available(iOS 26, *), let email {
+                AssistantView(email: email, identities: store.identities(of: email.accountId)) { written = $0; showsAssistant = false }
+            }
+        }
     }
 
     private func header(_ email: Email) -> some View {
@@ -350,53 +504,58 @@ struct Reader: View {
     /// Float over the mail, so there is no bar taking space from it.
     private func buttons(_ email: Email, _ current: Email) -> some View {
         let identities = store.identities(of: email.accountId)
-        return HStack {
-            if store.canArchive(current) {
-                HoldButton("Archive", "archivebox", hold: store.canTrash(current) ? "Delete" : nil) {
-                    Task { await store.archive(current) }
-                } onHold: { Task { await store.trash(current) } }
-            } else if store.canTrash(current) {
-                HoldButton("Delete", "trash") { Task { await store.trash(current) } }
+        return VStack(spacing: 0) {
+            if store.isOffline { OfflineLabel().float() }
+            UndoLabel()
+            HStack {
+                if store.canArchive(current) {
+                    HoldButton("Archive", "archivebox", hold: store.canTrash(current) ? "Delete" : nil) {
+                        store.archive([current])
+                    } onHold: { store.trash([current]) }
+                } else if store.canTrash(current) {
+                    HoldButton("Delete", "trash") { store.trash([current]) }
+                }
+                Spacer()
+                if !identities.isEmpty {
+                    HoldButton("Reply All", "arrowshape.turn.up.left.2", hold: "Reply") {
+                        store.draft = email.reply(all: true, identities: identities)
+                    } onHold: { store.draft = email.reply(all: false, identities: identities) }
+                }
+                Spacer()
+                if !identities.isEmpty {
+                    HoldButton("Forward", "arrowshape.turn.up.right") { store.draft = email.forward(identities: identities) }
+                }
             }
-            Spacer()
-            if !identities.isEmpty {
-                HoldButton("Reply All", "arrowshape.turn.up.left.2", hold: "Reply") {
-                    store.draft = email.reply(all: true, identities: identities)
-                } onHold: { store.draft = email.reply(all: false, identities: identities) }
-            }
-            Spacer()
-            if !identities.isEmpty {
-                HoldButton("Forward", "arrowshape.turn.up.right") { store.draft = email.forward(identities: identities) }
-            }
+            .padding(.horizontal, 28)
         }
-        .padding(.horizontal, 28)
         // HTML mail is drawn on white, also in dark mode.
         .environment(\.colorScheme, email.hasHTML ? .light : colorScheme)
     }
 
-    private func actions(_ email: Email, _ current: Email) -> some ToolbarContent {
+    @ToolbarContentBuilder private func actions(_ email: Email, _ current: Email) -> some ToolbarContent {
+        // Not in Spam: a neat summary makes a scam look better than it is.
+        if #available(iOS 26, *), Assistant.isReady, !store.isSpam(email) {
+            ToolbarItem(placement: .topBarTrailing) { Button("Assistant", systemImage: "sparkles") { showsAssistant = true } }
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        }
         ToolbarItem(placement: .topBarTrailing) {
             Menu("More", systemImage: "ellipsis") {
                 if email.hasHTML, !remoteImages, store.isSpam(email) {
                     Button("Load Remote Images", systemImage: "photo") { remoteImages = true }
                 }
                 Button(current.isFlagged ? "Unflag" : "Flag", systemImage: current.isFlagged ? "flag.slash" : "flag") {
-                    Task { await toggle("$flagged", !current.isFlagged, current) }
+                    store.flag([current], !current.isFlagged)
                 }
                 Button(current.isUnread ? "Mark as Read" : "Mark as Unread", systemImage: "envelope.badge") {
-                    Task { await toggle("$seen", current.isUnread, current) }
+                    Task { await store.setRead(current, current.isUnread) }
                 }
                 Menu("Move To", systemImage: "folder") {
                     ForEach((store.allMailboxes[current.accountId] ?? []).filter { current.mailboxIds[$0.id] != true }) { box in
-                        Button(box.name, systemImage: box.icon) { Task { await store.move(current, to: box) } }
+                        Button(box.name, systemImage: box.icon) { store.move(current, to: box) }
                     }
                 }
             }
         }
-    }
-
-    private func toggle(_ keyword: String, _ on: Bool, _ current: Email) async {
-        await store.set(keyword, on, for: current)
     }
 }
 
@@ -415,7 +574,7 @@ struct HoldButton: View {
         Image(systemName: icon).font(.title3)
             .frame(width: 48, height: 48)
             .contentShape(.circle)
-            .modifier(Glass())
+            .modifier(Glass(shape: .circle))
             .onTapGesture(perform: action)
             .onLongPressGesture {
                 guard hold != nil else { return action() }
@@ -431,12 +590,13 @@ struct HoldButton: View {
     }
 }
 
-private struct Glass: ViewModifier {
+private struct Glass<S: Shape>: ViewModifier {
+    let shape: S
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
-            content.glassEffect(.regular.interactive(), in: .circle)
+            content.glassEffect(.regular.interactive(), in: shape)
         } else {
-            content.background(.regularMaterial, in: .circle)
+            content.background(.regularMaterial, in: shape)
         }
     }
 }
@@ -444,6 +604,7 @@ private struct Glass: ViewModifier {
 /// Untrusted sender HTML: no JavaScript, nothing remote but images (see `Email.page`), and links open outside the app.
 struct MessageBody: UIViewRepresentable {
     let html: String
+    let bottom: CGFloat
     /// Loads a picture inside the message by its `cid:` address. Returns its bytes and type.
     let image: (String) async throws -> (Data, String)
 
@@ -479,7 +640,6 @@ struct MessageBody: UIViewRepresentable {
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
         view.allowsLinkPreview = false // a preview would load the page
-        view.scrollView.contentInset.bottom = 56 // the last lines can scroll clear of the buttons
         view.isOpaque = false // no white flash in dark mode
         view.backgroundColor = .clear
         return view
@@ -487,6 +647,7 @@ struct MessageBody: UIViewRepresentable {
 
     func updateUIView(_ view: WKWebView, context: Context) {
         context.coordinator.image = image
+        if view.scrollView.contentInset.bottom != bottom { view.scrollView.contentInset.bottom = bottom }
         guard context.coordinator.html != html else { return }
         context.coordinator.html = html
         view.loadHTMLString(html, baseURL: nil)

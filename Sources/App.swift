@@ -20,6 +20,7 @@ import UserNotifications
                 Task { await store.refresh() }
                 Task { await store.enablePush() } // also keeps the subscription from running out
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in store.leave() }
         }
     }
 }
@@ -70,26 +71,33 @@ extension Email.ID {
     /// The last check couldn't reach the server, so the list may be old.
     private(set) var isOffline = false
     private var answers = 0 // so a check that timed out can't hide that a later one worked
-    private(set) var opened: Email?
+    var opened: Email? { full.map(asChanged) }
+    private var full: Email?
     /// The account whose mailboxes are shown. Messages carry their own: act on that one, not this.
     private(set) var accountID: String?
     var mailboxID: String?
     var emailID: Email.ID?
     var search = ""
+    var filter: MailFilter? // not kept, so a forgotten one can't hide new mail
     var error: String?
     /// The message being written. Kept here so opening another message, say from a notification, can't lose it.
     var draft: Draft? { didSet { if draft == nil { Draft.delete() } } }
 
     /// What the list shows. Loads compare it before and after awaiting, so a slow reply can't fill the wrong mailbox.
-    struct Query: Hashable { let accountID, mailboxID: String?, search: String }
-    var query: Query { Query(accountID: accountID, mailboxID: mailboxID, search: search.trimmingCharacters(in: .whitespaces)) }
+    struct Query: Hashable { let accountID, mailboxID: String?, search: String, filter: MailFilter? }
+    var query: Query { Query(accountID: accountID, mailboxID: mailboxID, search: search.trimmingCharacters(in: .whitespaces), filter: filter) }
     private var loaded: Query?
 
     /// The mailbox id that stands for every account's inbox. "*" can't be a real one (RFC 8620 section 1.2).
     static let allInboxes = "*"
     var showsAllInboxes: Bool { mailboxID == Self.allInboxes }
 
-    var emails: [Email] { list.emails }
+    /// As the server has it, plus what was changed since. Kept apart, so that a refresh can't bring back the old state.
+    var emails: [Email] { leaving.isEmpty && marks.isEmpty ? list.emails : list.emails.filter { !leaving.contains($0.id) }.map(asChanged) }
+    /// Deleted, archived or moved, but the server hasn't agreed yet.
+    private var leaving: Set<Email.ID> = []
+    /// Keywords turned on or off, but the server hasn't agreed yet.
+    private var marks: [Email.ID: [String: Bool]] = [:]
     var mailboxes: [Mailbox] { accountID.flatMap { allMailboxes[$0] } ?? [] }
 
     /// Unread mail in every account's inbox: the app's badge.
@@ -143,11 +151,11 @@ extension Email.ID {
 
     private func save() {
         guard isLive, let jmap, showsStart else { return }
-        Snapshot(jmap, mailboxes: allMailboxes, identities: identities, emails: emails, genuine: genuine).save()
+        Snapshot(jmap, mailboxes: allMailboxes, identities: identities, emails: list.emails, genuine: genuine).save()
     }
 
     private var showsStart: Bool {
-        loaded == query && query.search.isEmpty && (accountID == jmap?.primaryAccountId || showsAllInboxes) && mailboxID == startMailbox
+        loaded == query && query.search.isEmpty && filter == nil && (accountID == jmap?.primaryAccountId || showsAllInboxes) && mailboxID == startMailbox
     }
 
     /// Downloads the newest messages in the inbox, and unread ones further down, so they open at once.
@@ -218,7 +226,7 @@ extension Email.ID {
             show(id.account)
             if jmap.accounts.count > 1 { mailboxID = Self.allInboxes }
         }
-        search = ""
+        search = ""; filter = nil
         emailID = id
     }
     private var tapped: Email.ID?
@@ -227,14 +235,14 @@ extension Email.ID {
         if let jmap, let device = Keychain.device { Task { try? await jmap.unsubscribe(device: device) } }
         UIApplication.shared.unregisterForRemoteNotifications() // stops them even if the server didn't hear
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        tapped = nil; pending = [:]; isOffline = false
+        tapped = nil; pending = [:]; leaving = []; marks = [:]; countdown?.cancel(); undo = nil; isOffline = false
         Keychain.delete(); Snapshot.delete()
         keeping?.cancel(); SavedMail.deleteAll()
         genuine = []; checked = []; Avatars.shared.deleteAll()
         try? FileManager.default.removeItem(at: JMAP.downloads)
         account = nil; jmap = nil; loaded = nil
         identities = []; allMailboxes = [:]; list = MailList()
-        accountID = nil; mailboxID = nil; emailID = nil; opened = nil; draft = nil; search = ""
+        accountID = nil; mailboxID = nil; emailID = nil; full = nil; draft = nil; search = ""; filter = nil
     }
 
     // MARK: Push
@@ -275,11 +283,12 @@ extension Email.ID {
     /// One source per account the list draws from.
     private var sources: [Source] {
         let accounts = showsAllInboxes ? jmap?.accounts.map(\.id) ?? [] : accountID.map { [$0] } ?? []
+        let narrowed = filter?.condition ?? [:]
         return accounts.compactMap { account in
             // Search covers all mail, not just the open mailbox.
-            if !query.search.isEmpty { return Source(account: account, filter: ["text": query.search]) }
+            if !query.search.isEmpty { return Source(account: account, filter: narrowed.merging(["text": query.search]) { $1 }) }
             let box = showsAllInboxes ? mailbox(role: "inbox", in: account)?.id : mailboxID
-            return box.map { Source(account: account, filter: ["inMailbox": $0]) }
+            return box.map { Source(account: account, filter: narrowed.merging(["inMailbox": $0]) { $1 }) }
         }
     }
 
@@ -344,19 +353,19 @@ extension Email.ID {
 
     /// Loads the selected message in full and marks it read.
     func openSelected() async {
-        opened = nil
+        full = nil
         guard let id = emailID else { return }
         await persist("open") {
             guard let jmap else { return }
             let email: Email
-            if let shown = emails.first(where: { $0.id == id }), var saved = SavedMail.load(id) {
+            if let shown = list.emails.first(where: { $0.id == id }), var saved = SavedMail.load(id) {
                 saved.keywords = shown.keywords; saved.mailboxIds = shown.mailboxIds
                 email = saved
             } else { email = try await jmap.email(id) }
             guard emailID == id, self.jmap != nil else { return }
-            opened = email
+            full = email
             clearNotification(id)
-            if email.isUnread { Task { await set("$seen", true, for: email) } } // also if the message is closed meanwhile
+            if asChanged(email).isUnread { Task { await setRead(email, true) } } // also if the message is closed meanwhile
         }
         if emailID == id, opened == nil, !Task.isCancelled { emailID = nil } // back to the list, not an endless spinner
     }
@@ -369,37 +378,188 @@ extension Email.ID {
         }
     }
 
-    // MARK: Changes. The server goes first; the list changes only once it agrees.
+    // MARK: Changes. They show at once, and are taken back if the server keeps refusing.
 
     /// How many have been made, so a refresh can tell whether it was overtaken.
     private var changes = 0
 
-    func set(_ keyword: String, _ on: Bool, for email: Email) async {
-        await persist("\(email.id) \(keyword)") {
-            guard let jmap else { return }
-            guard let boxes = try await update(email.id, ["keywords/\(keyword)": on ? true : NSNull()], on: jmap) else { return }
-            guard self.jmap != nil else { return }
-            changes += 1
-            allMailboxes[email.accountId] = boxes
-            if let index = emails.firstIndex(where: { $0.id == email.id }) {
-                list.emails[index].keywords[keyword] = on ? true : nil
+    /// One email's change, not yet confirmed by the server.
+    struct Change {
+        enum Kind { case keyword(String, Bool), mailboxes([String: Any]) }
+        let id: Email.ID, kind: Kind
+        var before: Bool? // an earlier change of the same keyword, if the server hasn't confirmed that either
+        var patch: [String: Any] {
+            switch kind {
+            case .keyword(let keyword, let on): ["keywords/\(keyword)": on ? true : NSNull()]
+            case .mailboxes(let patch): patch
             }
-            if opened?.id == email.id { opened?.keywords[keyword] = on ? true : nil }
-            save()
         }
     }
 
-    /// Nil if the message was deleted elsewhere: a saved copy still opens, so that is found out here. The list then catches up.
-    private func update(_ id: Email.ID, _ patch: [String: Any], on jmap: JMAP) async throws -> [Mailbox]? {
-        do { return try await jmap.update(id, patch) }
-        catch let error as JMAPError where error.type == "notFound" { changes += 1; await refresh(); return nil }
+    /// Changes of one kind that the server hasn't heard of yet, while the pop-up offers to take them back.
+    struct Undo {
+        let done, icon: String
+        fileprivate(set) var changes: [Change] = []
+        var text: String { changes.count == 1 ? done : "\(changes.count) \(done.lowercased())" }
+    }
+    private(set) var undo: Undo?
+    private var countdown: Task<Void, Never>?
+
+    /// More of the same kind joins what is already waiting. Another kind sends that on its way first.
+    private func offer(_ done: String, _ icon: String, _ changes: [Change]) {
+        let new = changes.filter { if case .mailboxes = $0.kind { !leaving.contains($0.id) } else { true } }
+        guard !new.isEmpty else { return }
+        if undo?.done != done { proceed() }
+        withAnimation {
+            if undo == nil { undo = Undo(done: done, icon: icon) }
+            undo?.changes += new.map(show)
+        }
+        if let id = emailID, leaving.contains(id) { emailID = nil }
+        AccessibilityNotification.Announcement("\(undo?.text ?? done). Undo is available.").post()
+        countdown?.cancel()
+        countdown = Task { // finding the button by ear takes longer
+            if (try? await Task.sleep(for: .seconds(UIAccessibility.isVoiceOverRunning ? 15 : 5))) != nil { self.proceed() }
+        }
+    }
+
+    func takeBack() {
+        countdown?.cancel()
+        withAnimation {
+            for change in undo?.changes ?? [] {
+                hide(change)
+                // The earlier change stood aside for this one, so it has to be sent again.
+                if case .keyword(let keyword, _) = change.kind, let before = change.before {
+                    let earlier = show(Change(id: change.id, kind: .keyword(keyword, before)))
+                    Task { await send([earlier], "changed") }
+                }
+            }
+            undo = nil
+        }
+    }
+
+    private func proceed() {
+        countdown?.cancel()
+        if let undo {
+            for changes in Dictionary(grouping: undo.changes, by: \.id.account).values { Task { await send(changes, undo.done.lowercased()) } }
+        }
+        withAnimation { undo = nil }
+    }
+
+    /// Changes what is on screen.
+    @discardableResult private func show(_ change: Change) -> Change {
+        var change = change
+        switch change.kind {
+        case .keyword(let keyword, let on):
+            change.before = marks[change.id]?[keyword]
+            marks[change.id, default: [:]][keyword] = on
+        case .mailboxes: leaving.insert(change.id)
+        }
+        return change
+    }
+
+    /// Whether it is still wanted: not taken back, nor changed again.
+    private func isShown(_ change: Change) -> Bool {
+        switch change.kind {
+        case .keyword(let keyword, let on): marks[change.id]?[keyword] == on
+        case .mailboxes: leaving.contains(change.id)
+        }
+    }
+
+    /// What is on screen is the server's word again.
+    private func hide(_ change: Change) {
+        guard isShown(change) else { return }
+        switch change.kind {
+        case .keyword(let keyword, _):
+            marks[change.id]?[keyword] = nil
+            if marks[change.id]?.isEmpty == true { marks[change.id] = nil }
+        case .mailboxes: leaving.remove(change.id)
+        }
+    }
+
+    /// Sends changes in one account. Emails the server refuses get three tries; then only those are taken back, and reported.
+    private func send(_ changes: [Change], _ done: String) async {
+        guard let account = changes.first?.id.account else { return }
+        var left = changes, tries = 3
+        await persist(UUID().uuidString) {
+            while true {
+                left.removeAll { !isShown($0) }
+                guard let jmap, !left.isEmpty else { return }
+                let answer = try await jmap.update(in: account, Dictionary(left.map { ($0.id.email, $0.patch) }) { $1 })
+                guard self.jmap != nil else { return }
+                self.changes += 1
+                if let mailboxes = answer.mailboxes { allMailboxes[account] = mailboxes }
+                var gone = false, refused: [Change] = []
+                for change in left {
+                    let error = answer.refused[change.id.email]
+                    if let error = error as? JMAPError, error.type == "notFound" { // deleted elsewhere
+                        gone = true
+                        list.emails.removeAll { $0.id == change.id }
+                    } else if error != nil { refused.append(change); continue } else { settle(change) }
+                    hide(change)
+                }
+                save()
+                if gone { Task { await refresh() } }
+                left = refused
+                tries -= 1
+                if tries == 0, let error = left.first.flatMap({ answer.refused[$0.id.email] }) {
+                    withAnimation { left.forEach(hide) }
+                    throw changes.count == 1 ? error
+                        : JMAPError("\(left.count) of \(changes.count) emails couldn't be \(done). \(error.localizedDescription)", refused: true)
+                }
+                if !left.isEmpty { try await Task.sleep(for: .seconds(2)) }
+            }
+        }
+    }
+
+    /// The server agreed.
+    private func settle(_ change: Change) {
+        switch change.kind {
+        case .keyword(let keyword, let on):
+            if let index = list.emails.firstIndex(where: { $0.id == change.id }) { list.emails[index].keywords[keyword] = on ? true : nil }
+            if full?.id == change.id { full?.keywords[keyword] = on ? true : nil }
+        case .mailboxes: list.emails.removeAll { $0.id == change.id }
+        }
+    }
+
+    private func asChanged(_ email: Email) -> Email {
+        var email = email
+        for (keyword, on) in marks[email.id] ?? [:] { email.keywords[keyword] = on ? true : nil }
+        return email
+    }
+
+    /// The app is no longer on screen: stop waiting, and ask iOS for the time to finish (about half a minute).
+    func leave() {
+        guard undo != nil || !pending.isEmpty else { return }
+        // Still held from last time if the app was left twice in a row.
+        if extraTime == .invalid { extraTime = UIApplication.shared.beginBackgroundTask { self.endExtraTime() } }
+        proceed()
+    }
+    private var extraTime = UIBackgroundTaskIdentifier.invalid
+    private func endExtraTime() {
+        UIApplication.shared.endBackgroundTask(extraTime)
+        extraTime = .invalid
+    }
+
+    func flag(_ emails: [Email], _ on: Bool) {
+        offer(on ? "Flagged" : "Unflagged", on ? "flag" : "flag.slash", emails.map { Change(id: $0.id, kind: .keyword("$flagged", on)) })
+    }
+
+    func markRead(_ emails: [Email], _ on: Bool) {
+        offer(on ? "Marked as read" : "Marked as unread", on ? "envelope.open" : "envelope.badge",
+              emails.filter { $0.isUnread == on }.map { Change(id: $0.id, kind: .keyword("$seen", on)) })
+    }
+
+    /// Without undo: opening a message does this by itself, and for a single one it is easy to turn back.
+    func setRead(_ email: Email, _ on: Bool) async {
+        await send([show(Change(id: email.id, kind: .keyword("$seen", on)))], "changed")
     }
 
     /// Archiving only takes mail out of the inbox, so other labels stay.
-    func archive(_ email: Email) async {
-        guard let inbox = mailbox(role: "inbox", in: email.accountId),
-              let archive = mailbox(role: "archive", in: email.accountId) else { return }
-        await change(email, ["mailboxIds/\(inbox.id)": NSNull(), "mailboxIds/\(archive.id)": true])
+    func archive(_ emails: [Email]) {
+        offer("Archived", "archivebox", emails.filter(canArchive).compactMap { email in
+            guard let inbox = mailbox(role: "inbox", in: email.accountId), let archive = mailbox(role: "archive", in: email.accountId) else { return nil }
+            return Change(id: email.id, kind: .mailboxes(["mailboxIds/\(inbox.id)": NSNull(), "mailboxIds/\(archive.id)": true]))
+        })
     }
 
     func canArchive(_ email: Email) -> Bool {
@@ -411,29 +571,18 @@ extension Email.ID {
     }
 
     /// Replaces every mailbox the message is in; `mailbox` must be in the message's account. Used for Trash (RFC 8621 section 4.6) and explicit moves.
-    func move(_ email: Email, to mailbox: Mailbox) async {
-        await change(email, ["mailboxIds": [mailbox.id: true]])
+    func move(_ email: Email, to mailbox: Mailbox) {
+        offer("Moved", "folder", [Change(id: email.id, kind: .mailboxes(["mailboxIds": [mailbox.id: true]]))])
     }
 
     func canTrash(_ email: Email) -> Bool {
         mailbox(role: "trash", in: email.accountId).map { email.mailboxIds[$0.id] != true } ?? false
     }
 
-    func trash(_ email: Email) async {
-        if let trash = mailbox(role: "trash", in: email.accountId) { await move(email, to: trash) }
-    }
-
-    private func change(_ email: Email, _ patch: [String: Any]) async {
-        await persist("\(email.id) mailbox") {
-            guard let jmap else { return }
-            guard let boxes = try await update(email.id, patch, on: jmap) else { return }
-            guard self.jmap != nil else { return }
-            changes += 1
-            allMailboxes[email.accountId] = boxes
-            list.emails.removeAll { $0.id == email.id }
-            if emailID == email.id { emailID = nil }
-            save()
-        }
+    func trash(_ emails: [Email]) {
+        offer("Deleted", "trash", emails.filter(canTrash).compactMap { email in
+            mailbox(role: "trash", in: email.accountId).map { Change(id: email.id, kind: .mailboxes(["mailboxIds": [$0.id: true]])) }
+        })
     }
 
     func send(_ draft: Draft) async throws {
@@ -465,6 +614,7 @@ extension Email.ID {
         pending[key] = mine
         while await attempt(work), (try? await Task.sleep(for: .seconds(5))) != nil, pending[key] == mine {}
         if pending[key] == mine { pending[key] = nil }
+        if pending.isEmpty, extraTime != .invalid { endExtraTime() }
     }
     private var pending: [String: UUID] = [:]
 }

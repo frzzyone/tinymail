@@ -49,6 +49,12 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         }
         func id(_ email: String, in account: String = "a1") -> Email.ID { Email.ID(account: account, email: email) }
 
+        func update(_ id: Email.ID, _ patch: [String: Any]) async throws -> [Mailbox] {
+            let answer = try await jmap.update(in: id.account, [id.email: patch])
+            if let error = answer.refused[id.email] { throw error }
+            return answer.mailboxes ?? []
+        }
+
         // First, while the mail is untouched: both inboxes as one list.
         var list = MailList([Source(account: "a1", filter: inbox), Source(account: "a2", filter: ["inMailbox": "t-in"])])
         list.add(try await jmap.emails(list.next))
@@ -68,7 +74,7 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
             if removed == 0 { small.emails.removeLast(); removed = 1 }
         }
         expect(small.emails.count == 65 || small.emails.count == 64, "small pages reach everything: \(small.emails.count)")
-        _ = try await jmap.update(id("e1", in: "a2"), ["keywords/$flagged": true])
+        _ = try await update(id("e1", in: "a2"), ["keywords/$flagged": true])
         let untouched = try await jmap.email(id("e1")), flagged = try await jmap.email(id("e1", in: "a2"))
         expect(!untouched.isFlagged && flagged.isFlagged && flagged.title == "Team minutes", "a change stays in its own account")
 
@@ -79,13 +85,35 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         expect(second.count == 13 && Set(first.map(\.id)).isDisjoint(with: second.map(\.id)), "second page")
         expect(try await mail(inbox, after: second.last!.emailId).isEmpty, "end of list")
         expect(try await mail(["text": "winter"]).map(\.emailId) == ["e2"], "search")
+        for (filter, matches) in [(MailFilter.unread, \Email.isUnread), (.flagged, \.isFlagged), (.attachment, \.hasAttachment)] {
+            let found = try await mail(filter.condition.merging(["inMailbox": "mb-in"]) { $1 })
+            expect(found.allSatisfy { $0[keyPath: matches] && $0.mailboxIds["mb-in"] == true } && (filter == .flagged || !found.isEmpty), "filter: \(filter.rawValue), \(found.count)")
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Ho_Chi_Minh")!
+        let now = try Date("2026-12-30T10:00:00+07:00", strategy: .iso8601)
+        let british = Locale(identifier: "en_GB")
+        let ages: [Double] = [-20, 30, 300, 6300, 100_000, 259_200, 518_400, 604_800, 36_288_000]
+        let dates: [String] = ages.map { now.addingTimeInterval(-$0).inList(now: now, calendar: calendar, locale: british) }
+        print("     ", dates)
+        expect(dates == ["Now", "Now", "5 min ago", "08:15", "Yesterday", "Sunday", "Thursday", "23 Dec", "5 Nov 2025"], "dates in the list")
+        let midnight = try Date("2026-12-30T00:10:00+07:00", strategy: .iso8601)
+        expect(midnight.addingTimeInterval(-1200).inList(now: midnight, calendar: calendar, locale: british) == "20 min ago", "just before midnight")
         await fails("method error surfaces", containing: "anchorNotFound") { _ = try await mail(inbox, after: "gone") }
 
-        var boxes = try await jmap.update(id("e1"), ["keywords/$seen": true])
+        var boxes = try await update(id("e1"), ["keywords/$seen": true])
         expect(boxes.first { $0.role == "inbox" }?.unreadEmails == 1, "mark read updates the count")
-        boxes = try await jmap.update(id("e4"), ["mailboxIds/mb-in": NSNull(), "mailboxIds/mb-ar": true])
+        boxes = try await update(id("e4"), ["mailboxIds/mb-in": NSNull(), "mailboxIds/mb-ar": true])
         expect(try await mail(["inMailbox": "mb-ar"]).map(\.emailId) == ["e4"], "archive")
-        await fails("notUpdated surfaces", containing: "notFound") { _ = try await jmap.update(id("gone"), [:]) }
+        await fails("notUpdated surfaces", containing: "notFound") { _ = try await update(id("gone"), [:]) }
+
+        // Five at once: the server takes two at a time, refuses one and no longer has another.
+        var many: [String: [String: Any]] = ["e10": [:], "e11": [:], "e12": [:]].mapValues { _ in ["keywords/$flagged": true] }
+        many["e13"] = ["keywords/refuse": true]; many["gone"] = ["keywords/$flagged": true]
+        let answer = try await jmap.update(in: "a1", many)
+        expect(answer.refused.mapValues { ($0 as? JMAPError)?.type } == ["e13": "forbidden", "gone": "notFound"] && answer.mailboxes != nil, "several at once: refused ones told apart")
+        expect(try await mail(["hasKeyword": "$flagged", "inMailbox": "mb-in"]).count == 3, "several at once: the rest went through")
+        _ = try await jmap.update(in: "a1", ["e10", "e11", "e12"].reduce(into: [:]) { $0[$1] = ["keywords/$flagged": NSNull()] })
 
         let plain = try await jmap.email(id("e1")), html = try await jmap.email(id("e2"))
         expect(plain.page(remoteImages: false).contains("a &lt;new&gt; place &amp; it"), "plain text escaped")
@@ -242,7 +270,7 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
                && kept?.inReplyTo == reply.inReplyTo && kept?.references == reply.references, "saved draft reads back the same")
 
         try await post("/drop")
-        await fails("a dropped connection: changes don't repeat") { _ = try await jmap.update(id("e1"), ["keywords/$flagged": true]) }
+        await fails("a dropped connection: changes don't repeat") { _ = try await update(id("e1"), ["keywords/$flagged": true]) }
 
         for (n, bad) in ["<style ", "<", "<head>", "<br"].enumerated() {
             try await post("/deliver", ["account": "a1", "id": "bad\(n)", "name": "Bad", "subject": "Bad", "when": "2026-12-26T00:00:00Z",
