@@ -430,9 +430,9 @@ struct Reader: View {
                     header(email)
                     Divider()
                     // Remote images tell the sender the mail was opened. Spammers shouldn't learn that.
-                    MessageBody(html: email.page(remoteImages: remoteImages || !store.isSpam(email)),
+                    MessageBody(html: email.page(remoteImages: remoteImages || !store.isSpam(email)), paper: email.hasHTML ? .white : .clear,
                                 // The last lines can scroll clear of the buttons.
-                                bottom: 56 + (store.isOffline ? OfflineLabel.floating : 0)) { key in
+                                bottom: 72 + (store.isOffline ? OfflineLabel.floating : 0)) { key in
                         guard let jmap = store.jmap, let part = email.image(key) else { throw URLError(.fileDoesNotExist) }
                         return (try await jmap.data(part, account: email.accountId), part.type)
                     }
@@ -527,8 +527,10 @@ struct Reader: View {
                 }
             }
             .padding(.horizontal, 28)
+            .background { Fade().padding(.top, -36).ignoresSafeArea(edges: .bottom).allowsHitTesting(false) }
+            .environment(\.colorScheme, .dark)
         }
-        // HTML mail is drawn on white, also in dark mode.
+        // For the labels: HTML mail is drawn on white, also in dark mode.
         .environment(\.colorScheme, email.hasHTML ? .light : colorScheme)
     }
 
@@ -556,6 +558,15 @@ struct Reader: View {
                 }
             }
         }
+    }
+}
+
+/// Darkens the mail behind the buttons, whatever its colors. Eased, so no edge shows where it starts.
+private struct Fade: View {
+    var body: some View {
+        LinearGradient(stops: stride(from: 0, through: 1, by: 0.1).map {
+            .init(color: .black.opacity(0.95 * UnitCurve.easeInOut.value(at: $0)), location: $0 * 0.85)
+        }, startPoint: .top, endPoint: .bottom)
     }
 }
 
@@ -604,6 +615,7 @@ private struct Glass<S: Shape>: ViewModifier {
 /// Untrusted sender HTML: no JavaScript, nothing remote but images (see `Email.page`), and links open outside the app.
 struct MessageBody: UIViewRepresentable {
     let html: String
+    let paper: UIColor // the page's own background, for the space past its end
     let bottom: CGFloat
     /// Loads a picture inside the message by its `cid:` address. Returns its bytes and type.
     let image: (String) async throws -> (Data, String)
@@ -641,7 +653,6 @@ struct MessageBody: UIViewRepresentable {
         view.navigationDelegate = context.coordinator
         view.allowsLinkPreview = false // a preview would load the page
         view.isOpaque = false // no white flash in dark mode
-        view.backgroundColor = .clear
         return view
     }
 
@@ -650,6 +661,7 @@ struct MessageBody: UIViewRepresentable {
         if view.scrollView.contentInset.bottom != bottom { view.scrollView.contentInset.bottom = bottom }
         guard context.coordinator.html != html else { return }
         context.coordinator.html = html
+        view.backgroundColor = paper
         view.loadHTMLString(html, baseURL: nil)
     }
 
