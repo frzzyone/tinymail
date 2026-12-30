@@ -228,7 +228,6 @@ struct MessageList: View {
             }
         }
         .navigationTitle(isPicking ? "\(chosen.count) selected" : store.showsAllInboxes ? "All Inboxes" : store.mailboxes.first { $0.id == store.mailboxID }?.name ?? "Mail")
-        .modifier(Subtitle(text: store.filter?.only))
         // Behind the list, so it can go away without making the list anew. Only where it is at the bottom: above the rows, they would move up.
         .background {
             if #available(iOS 26, *), isPicking, isAlone {} else { Color.clear.searchable(text: $store.search, prompt: "Search all mail") }
@@ -270,6 +269,7 @@ struct MessageList: View {
         .padding(.horizontal, 28)
     }
 
+    /// Its color is the only sign that a filter is on. A line under the title moved the title and the list as it came and went.
     @ViewBuilder private var filterMenu: some View {
         let menu = Menu(store.filter.map { "Filter: \($0.rawValue)" } ?? "Filter", systemImage: "line.3.horizontal.decrease") {
             ForEach(MailFilter.allCases, id: \.self) { filter in
@@ -290,27 +290,12 @@ private extension MailFilter {
         case .attachment: "paperclip"
         }
     }
-    var only: String {
-        switch self {
-        case .unread: "Unread only"
-        case .flagged: "Flagged only"
-        case .attachment: "With attachments only"
-        }
-    }
     var none: String {
         switch self {
         case .unread: "No unread messages"
         case .flagged: "No flagged messages"
         case .attachment: "No messages with attachments"
         }
-    }
-}
-
-/// Under the title. Before iOS 26 there is no such place, and the filled button has to do.
-private struct Subtitle: ViewModifier {
-    let text: String?
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) { content.navigationSubtitle(text ?? "") } else { content }
     }
 }
 
