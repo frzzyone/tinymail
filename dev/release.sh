@@ -1,29 +1,28 @@
 #!/bin/sh
 # Makes the Mac download: build/release/Tinymail.zip, signed with Developer ID and notarized. Publishes nothing.
-# First raise MARKETING_VERSION in project.yml. Needs Xcode signed in to the team, whose Developer ID certificate Apple
-# keeps, and a notarytool login saved under the name in NOTARY_PROFILE. Usage: NOTARY_PROFILE=name sh dev/release.sh
+# First raise MARKETING_VERSION in project.yml. Works with the Mac locked and without Xcode's Apple login. Needs a Developer
+# ID Application certificate, and the App Store Connect key named in Local.xcconfig for the notarization. If the certificate
+# is in a keychain of its own, unlock that first and name it: KEYCHAIN=path sh dev/release.sh
 set -e
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 . ./Local.xcconfig
 out=build/release
-# xcodebuild on a locked Mac signs Xcode out, and here the login is needed, so dev/xcode-login.sh can't help.
-if ioreg -n Root -d1 | grep -q '"CGSSessionScreenIsLocked"=Yes'; then echo "Unlock the Mac first" >&2; exit 1; fi
 
 rm -rf "$out/work" "$out/Tinymail.zip"; mkdir -p "$out/work"
 xcodegen generate -q
-xcodebuild -project TinyMail.xcodeproj -scheme TinyMailMac -configuration Release -destination 'generic/platform=macOS' \
-    -archivePath "$out/work/TinyMail.xcarchive" -quiet archive
+# Xcode's own settings stay out of reach: on a locked Mac xcodebuild can't read the Apple login in them and drops it.
+CFFIXED_USER_HOME="$PWD/$out/work/home" xcodebuild -project TinyMail.xcodeproj -scheme TinyMailMac -configuration Release -destination 'generic/platform=macOS' \
+    -derivedDataPath "$out/work/derived" -archivePath "$out/work/TinyMail.xcarchive" -quiet \
+    CODE_SIGNING_ALLOWED=NO HOME="$HOME" archive
 [ "$ARCHIVE_ONLY" ] && exit 0
-cat > "$out/work/export.plist" <<P
-<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>method</key><string>developer-id</string><key>signingStyle</key><string>automatic</string><key>teamID</key><string>$DEVELOPMENT_TEAM</string></dict></plist>
-P
-xcodebuild -exportArchive -archivePath "$out/work/TinyMail.xcarchive" -exportOptionsPlist "$out/work/export.plist" \
-    -exportPath "$out/work" -allowProvisioningUpdates -quiet
 app="$out/work/Tinymail.app"
+ditto "$out/work/TinyMail.xcarchive/Products/Applications/Tinymail.app" "$app"
+codesign --force --options runtime --timestamp --entitlements Mac/TinyMailMac.entitlements \
+    ${KEYCHAIN:+--keychain "$KEYCHAIN"} --sign "Developer ID Application" "$app"
 ditto -c -k --keepParent "$app" "$out/work/notarize.zip"
-xcrun notarytool submit "$out/work/notarize.zip" --keychain-profile "${NOTARY_PROFILE:?}" --wait
+xcrun notarytool submit "$out/work/notarize.zip" --wait \
+    --key "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID"
 xcrun stapler staple "$app"
 codesign --verify --strict "$app"
 spctl -a -vv "$app"

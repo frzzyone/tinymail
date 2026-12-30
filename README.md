@@ -57,7 +57,7 @@ To run your own relay, put your team id and APNs key id in `relay/wrangler.jsonc
 | `node relay/check.mjs` | tests the relay |
 | `python3 dev/fakejmap.py` | the fake server alone; sign in to `http://localhost:8765` with token `test-token` |
 | `sh dev/mac.sh` | builds the Mac app and installs it in Applications |
-| `NOTARY_PROFILE=name sh dev/release.sh` | makes the signed and notarized Mac download, without publishing it |
+| `sh dev/release.sh` | makes the signed and notarized Mac download, without publishing it |
 | `sh dev/upload.sh` | uploads the iPhone app to TestFlight |
 
 ## License and credits
