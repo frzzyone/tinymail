@@ -88,3 +88,21 @@ targets:
       # Signed with the certificate on this Mac; needs no profile, so Xcode's login isn't used.
       CODE_SIGN_STYLE: Manual
       CODE_SIGN_IDENTITY: Apple Development
+  # Taps through the iPhone app in a simulator of its own, against dev/fakejmap.py. Run: sh dev/uitest.sh
+  TinyMailUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{target: TinyMail}]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.frzzy.tinymail.uitests
+      GENERATE_INFOPLIST_FILE: YES
+      TARGETED_DEVICE_FAMILY: "1,2"
+      # Not the MainActor the app builds with: XCTestCase's own setUp and initializers are not, and Swift 6 refuses an override that differs.
+      SWIFT_DEFAULT_ACTOR_ISOLATION: Nonisolated
+schemes:
+  TinyMail: # named here because Xcode stops making it by itself once any scheme is
+    build: {targets: {TinyMail: all}}
+  TinyMailUITests:
+    build: {targets: {TinyMail: all, TinyMailUITests: [test]}}
+    test: {targets: [TinyMailUITests]}

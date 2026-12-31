@@ -136,6 +136,7 @@ struct JMAP {
     private static let http = URLSession(configuration: .ephemeral, delegate: SameHostAuth(), delegateQueue: nil)
 
     private let authorization, downloadTemplate: String
+    private let eventSource: String? // the event source template as the server sent it
     let apiURL, sessionURL: URL
     let session: Data // as the server sent it
     private let maxChanges: Int // in one Email/set
@@ -175,6 +176,7 @@ struct JMAP {
             struct Ignored: Decodable { init(from decoder: Decoder) {} }
             struct Limits: Decodable { let maxObjectsInSet: Int? }
             let apiUrl, downloadUrl: String
+            let eventSourceUrl: String?
             let state: String?
             let primaryAccounts: [String: String]
             let accounts: [String: Account]
@@ -201,6 +203,7 @@ struct JMAP {
         sessionURL = finalURL
         primaryAccountId = account
         downloadTemplate = session.downloadUrl
+        eventSource = session.eventSourceUrl
         apiURL = try Self.secure(URL(string: session.apiUrl, relativeTo: finalURL))
     }
 
@@ -226,13 +229,48 @@ struct JMAP {
         guard let response = response as? HTTPURLResponse else { throw JMAPError("Unexpected response.") }
         switch response.statusCode {
         case 200..<300: return (data, response.url ?? request.url!)
-        case 401, 403: throw JMAPError("The server rejected your credentials.", refused: true)
+        case 401, 403:
+            var error = JMAPError("The server rejected your credentials.", refused: true)
+            error.status = response.statusCode
+            throw error
         default:
             let problem = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             var error = JMAPError(problem?["detail"] as? String ?? "Server returned HTTP \(response.statusCode).",
                                   refused: 400..<500 ~= response.statusCode)
             error.status = response.statusCode
             throw error
+        }
+    }
+
+    /// Calls `changed` each time the server says mail changed (RFC 8620 section 7.3), for as long as the connection lasts.
+    /// Returns when the server ends it, throws when it breaks or when the server offers no event source.
+    func listen(ping: Int = 30, _ changed: () async -> Void) async throws {
+        guard let eventSource else { throw JMAPError("This server has no event source.") }
+        var url = eventSource
+        for (key, value) in ["types": "*", "closeafter": "no", "ping": String(ping)] {
+            url = url.replacingOccurrences(of: "{\(key)}", with: value)
+        }
+        var request = URLRequest(url: try Self.secure(URL(string: url, relativeTo: sessionURL)))
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = Double(ping) * 3
+        let (bytes, response) = try await Self.http.bytes(for: request)
+        guard let response = response as? HTTPURLResponse else { throw JMAPError("Unexpected response.") }
+        switch response.statusCode {
+        case 200: break
+        case 401, 403:
+            var error = JMAPError("The server rejected your credentials.", refused: true)
+            error.status = response.statusCode
+            throw error
+        default:
+            var error = JMAPError("Server returned HTTP \(response.statusCode).")
+            error.status = response.statusCode
+            throw error
+        }
+        var name = ""
+        for try await line in bytes.lines {
+            if line.hasPrefix("event:") { name = line.dropFirst(6).trimmingCharacters(in: .whitespaces) }
+            else if line.hasPrefix("data:"), name == "state" { await changed() }
         }
     }
 
@@ -384,6 +422,27 @@ struct JMAP {
                 return Email.ID(account: account.id, email: id)
             }
         })
+    }
+
+    /// How this message says its list can be left (RFC 2369, RFC 8058), if it does. Asked for on its own, like `genuine`.
+    func unsubscribe(_ id: Email.ID) async throws -> Unsubscribe? {
+        let list = "header:List-Unsubscribe:asRaw", post = "header:List-Unsubscribe-Post:asRaw"
+        let answer = try await call([("Email/get", id.account, ["ids": [id.email], "properties": ["id", list, post]])])
+        guard let object = (try answer.raw(0)["list"] as? [[String: Any]])?.first else { return nil }
+        return Unsubscribe(list: object[list] as? String, post: object[post] as? String)
+    }
+
+    /// Tells the sender's server, which takes it from there (RFC 8058). Nothing of ours goes along: no login, no cookies.
+    static func unsubscribe(oneClick url: URL) async throws {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("List-Unsubscribe=One-Click".utf8)
+        let answer = try await URLSession(configuration: .ephemeral).data(for: request)
+        let status = (answer.1 as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw JMAPError("The sender's server refused (HTTP \(status)). Try the link in the mail itself.")
+        }
     }
 
     func data(_ part: Part, account: String, name: String = "attachment") async throws -> Data {
@@ -543,6 +602,41 @@ extension JMAP {
         for key in ["notCreated", "notUpdated"] {
             if let error = (result[key] as? [String: [String: Any]])?.values.first { throw JMAPError(error) }
         }
+    }
+}
+
+/// A way to leave a mailing list, the best one a message offers.
+enum Unsubscribe: Equatable {
+    case oneClick(URL)                            // a POST is all it takes
+    case mail(to: String, subject: String, body: String) // a message to send
+    case page(URL)                                // a web page to finish it on
+
+    /// From the raw `List-Unsubscribe` and `List-Unsubscribe-Post` headers.
+    init?(list: String?, post: String?) {
+        // The addresses between < and >, in order, with the folding a header may add taken out of each.
+        let addresses = (list ?? "").components(separatedBy: "<").dropFirst().compactMap { part -> String? in
+            guard let end = part.firstIndex(of: ">") else { return nil }
+            return String(part[part.startIndex..<end]).filter { !$0.isWhitespace }
+        }
+        let links = addresses.compactMap(URLComponents.init(string:))
+        let clicks = post?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "list-unsubscribe=one-click"
+        // One click first, but only where a server can answer it: a web address.
+        if clicks, let web = links.first(where: { $0.scheme == "https" || ($0.scheme == "http" && $0.host == "localhost") }), let url = web.url {
+            self = .oneClick(url)
+            return
+        }
+        // Then a message: it costs the user something to send, while a page can simply be opened.
+        for address in addresses {
+            guard let parts = URLComponents(string: address), parts.scheme == "mailto",
+                  let recipient = parts.percentEncodedPath.removingPercentEncoding, !recipient.isEmpty else { continue }
+            let answers = parts.queryItems ?? []
+            self = .mail(to: recipient, subject: answers.first { $0.name == "subject" }?.value ?? "Unsubscribe",
+                         body: answers.first { $0.name == "body" }?.value ?? "")
+            return
+        }
+        // And last the web page, which is not plain http: that is a list that wants to be believed.
+        guard let page = links.first(where: { $0.scheme == "https" }), let url = page.url else { return nil }
+        self = .page(url)
     }
 }
 
@@ -886,22 +980,34 @@ extension Email {
 }
 
 extension Address {
-    /// Parses "a@x.com, Bo <bo@y.com>". Throws on anything that isn't an address rather than dropping it.
-    // ponytail: splits on every comma, so `"Doe, Jane" <j@x>` is an error; write a real RFC 5322 parser if people hit it.
+    /// Parses "a@x.com, "Doe, Jane" <bo@y.com>". Throws on anything that isn't an address rather than dropping it.
     static func parse(_ text: String) throws -> [Address] {
-        try text.split(whereSeparator: { ",;\n".contains($0) }).compactMap { item in
-            let item = item.trimmingCharacters(in: .whitespaces)
-            if item.isEmpty { return nil }
-            var address = Address(name: nil, email: item)
-            if let open = item.lastIndex(of: "<"), item.hasSuffix(">") {
-                address = Address(name: item[..<open].trimmingCharacters(in: CharacterSet(charactersIn: " \"")),
-                                  email: String(item[item.index(after: open)...].dropLast()))
-            }
-            guard address.email.wholeMatch(of: /[^\s@<>"]+@[^\s@<>"]+/) != nil else {
+        var out: [Address] = [], typed = "", name = "", inside = ""
+        var quoted = false, escaped = false, angle = false, after = false, junk = false
+        func end() throws {
+            let item = typed.trimmingCharacters(in: .whitespaces), mail = after ? inside : item // no name: the item as typed is the address
+            let who = after ? name.trimmingCharacters(in: .whitespaces) : "", broken = angle || quoted || junk
+            typed = ""; name = ""; inside = ""; quoted = false; escaped = false
+            angle = false; after = false; junk = false
+            if item.isEmpty { return } // an empty item: two separators in a row, a trailing one, or only spaces
+            guard !broken && mail.wholeMatch(of: /[^\s@<>"]+@[^\s@<>"]+/) != nil else {
                 throw JMAPError("“\(item)” isn't an email address.")
             }
-            return address
+            out.append(Address(name: who.isEmpty ? nil : who, email: mail))
         }
+        for ch in text {
+            if escaped { escaped = false }                                              // a backslash makes the next character literal
+            else if quoted && ch == "\\" { escaped = true; typed.append(ch); continue } // so \" is a quote in the name
+            else if ch == "\"" && !after { quoted.toggle(); typed.append(ch); continue } // the quotes are not part of the name
+            else if ch == "<" && !angle && !after && !quoted { angle = true; typed.append(ch); continue }
+            else if ch == ">" && angle { angle = false; after = true; typed.append(ch); continue }
+            else if !angle && !quoted && (ch == "," || ch == ";" || ch.isNewline) { try end(); continue }
+            else if after && !ch.isWhitespace { junk = true }                            // text after the address
+            typed.append(ch)
+            if angle { inside.append(ch) } else if !after { name.append(ch) }
+        }
+        try end()
+        return out
     }
 }
 
@@ -910,16 +1016,146 @@ extension String {
         replacing("&", with: "&amp;").replacing("<", with: "&lt;").replacing(">", with: "&gt;")
     }
 
-    // Mail can be hostile: no pattern may rescan the rest of the text from every "<".
-    // ponytail: regex strip, only for quoting HTML-only mail in replies; use a real HTML-to-text pass if quotes look bad.
-    fileprivate var htmlStripped: String {
-        var text = self
-        for (pattern, replacement) in [("(?is)<(style|script|head)\\b.*?(</\\1>|\\z)", ""), ("\\s+", " "),
-                                       ("(?i)<br\\s*/?>|</(p|div|tr|h[1-6]|li)>", "\n"), ("<[^<>]*>", ""),
-                                       ("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
-                                       ("&#39;", "'"), ("&amp;", "&"), (" *\n *", "\n"), ("\n{3,}", "\n\n")] {
-            text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+    /// The plain text of an HTML mail, the text a reply quotes. One pass over the characters: mail can be
+    /// hostile, so no step may rescan the rest of the text from a "<" or an "&".
+    var htmlStripped: String {
+        let chars = [Character](self)
+        let named = ["nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "hellip": "…",
+                     "mdash": "—", "ndash": "–", "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”",
+                     "copy": "©", "reg": "®", "trade": "™", "euro": "€", "bull": "•", "middot": "·",
+                     "laquo": "«", "raquo": "»"]
+        var out = [Character](), breaks = 0, space = false, cell = false, at = 0
+        var link: (start: Int, href: String)?
+        // Adds text, after the line breaks and the space that are owed.
+        func add(_ text: String) {
+            if breaks > 0 { out.append(contentsOf: String(repeating: "\n", count: breaks)); breaks = 0; space = false; cell = false }
+            else if space || cell { out.append(" "); space = false; cell = false }
+            out.append(contentsOf: text)
         }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A block ended: a line break, and never more than one empty line in a row.
+        func lineBreak() { breaks = min(breaks + 1, 2); space = false }
+        // This begins a line of its own: a list item, or a rule.
+        func ownLine() { breaks = max(breaks, 1); space = false }
+        // A block that opens after text starts a line of its own.
+        func blockStart() { if !out.isEmpty { ownLine() } }
+        // Where the next `what` starts at or after `from`, ignoring case, or nil when it isn't there.
+        func find(_ what: String, from: Int) -> Int? {
+            let what = [Character](what)
+            guard !what.isEmpty, from < chars.count else { return nil }
+            var j = from
+            while j + what.count <= chars.count {
+                var k = 0
+                while k < what.count, chars[j + k].lowercased() == String(what[k]) { k += 1 }
+                if k == what.count { return j }
+                j += 1
+            }
+            return nil
+        }
+        // The name and the attributes of the tag at `at`, and where it ends. Names are case-insensitive.
+        func tag(_ from: Int) -> (name: String, attrs: [String: String], end: Int, closing: Bool)? {
+            var j = from + 1, closing = false
+            if j < chars.count, chars[j] == "/" { closing = true; j += 1 }
+            guard j < chars.count, chars[j].isLetter else { return nil }
+            let nameStart = j
+            while j < chars.count, chars[j] != ">", chars[j] != "/", !chars[j].isWhitespace { j += 1 }
+            let name = String(chars[nameStart..<j]).lowercased()
+            var attrs: [String: String] = [:]
+            while j < chars.count {
+                while j < chars.count, chars[j].isWhitespace { j += 1 }
+                guard j < chars.count, chars[j].isLetter else { break }
+                let attrStart = j
+                while j < chars.count, chars[j] != "=", chars[j] != ">", !chars[j].isWhitespace { j += 1 }
+                let attr = String(chars[attrStart..<j]).lowercased()
+                var value = ""
+                if j < chars.count, chars[j] == "=" {
+                    j += 1
+                    while j < chars.count, chars[j].isWhitespace { j += 1 }
+                    if j < chars.count, chars[j] == "\"" || chars[j] == "'" {
+                        let quote = chars[j]
+                        j += 1
+                        let start = j
+                        while j < chars.count, chars[j] != quote { j += 1 }
+                        value = String(chars[start..<j])
+                        if j < chars.count { j += 1 }
+                    } else {
+                        let start = j
+                        while j < chars.count, chars[j] != ">", !chars[j].isWhitespace { j += 1 }
+                        value = String(chars[start..<j])
+                    }
+                }
+                attrs[attr] = value
+            }
+            while j < chars.count, chars[j] != ">" { j += 1 }
+            return (name, attrs, min(j + 1, chars.count), closing)
+        }
+        while at < chars.count {
+            let c = chars[at]
+            if c == "<" {
+                if at + 1 < chars.count, chars[at + 1] == "!" {
+                    if at + 3 < chars.count, chars[at + 2] == "-", chars[at + 3] == "-" {
+                        var j = at + 4 // a comment, closed or not
+                        while j + 2 < chars.count, chars[j] != "-" || chars[j + 1] != "-" || chars[j + 2] != ">" { j += 1 }
+                        at = j + 2 < chars.count ? j + 3 : chars.count
+                    } else {
+                        var j = at + 2 // a declaration such as <!DOCTYPE html>
+                        while j < chars.count, chars[j] != ">" { j += 1 }
+                        at = min(j + 1, chars.count)
+                    }
+                    continue
+                }
+                if let t = tag(at) {
+                    at = t.end
+                    switch t.name {
+                    case "style", "script", "head": if !t.closing { at = find("</\(t.name)", from: at) ?? chars.count }
+                    case "a":
+                        if t.closing {
+                            if let (start, href) = link {
+                                link = nil
+                                let text = String(out[start...])
+                                if !href.isEmpty, !href.hasPrefix("#"), !href.lowercased().hasPrefix("javascript:"),
+                                   text != href, href != "mailto:" + text { add(" <\(href)>") }
+                            }
+                        } else { link = (out.count, t.attrs["href"] ?? "") }
+                    case "img": if !t.closing, let alt = t.attrs["alt"], !alt.isEmpty { add("[\(alt)]") }
+                    case "br": if !t.closing { lineBreak() }
+                    case "td", "th": if t.closing { cell = true }
+                    case "blockquote": if t.closing { lineBreak() } else { blockStart() }
+                    case "li": if t.closing { lineBreak() } else { ownLine(); add("- ") }
+                    case "hr": if !t.closing { ownLine(); add("---"); lineBreak() }
+                    case "table", "ul", "ol": if !t.closing { blockStart() }
+                    case "tr": if t.closing { lineBreak() }
+                    case "p", "div", "h1", "h2", "h3", "h4", "h5", "h6":
+                        if t.closing { lineBreak() } else { blockStart() }
+                    default: break
+                    }
+                    continue
+                }
+                add("<") // not a tag: keep the "<" as it was typed
+                at += 1
+                continue
+            }
+            if c == "&" {
+                var j = at + 1, stop = at + 1
+                var decoded: String?
+                if j < chars.count, chars[j] == "#" {
+                    var k = j + 1, hex = false
+                    if k < chars.count, chars[k] == "x" || chars[k] == "X" { hex = true; k += 1 }
+                    var digits = ""
+                    while k < chars.count, (hex ? chars[k].isHexDigit : chars[k].isNumber) { digits.append(chars[k]); k += 1 }
+                    if k < chars.count, chars[k] == ";", let value = UInt32(digits, radix: hex ? 16 : 10), value != 0,
+                       let scalar = Unicode.Scalar(value) { decoded = String(scalar); stop = k + 1 }
+                } else {
+                    var name = ""
+                    while j < chars.count, chars[j].isLetter { name.append(chars[j]); j += 1 }
+                    if j < chars.count, chars[j] == ";", let value = named[name] { decoded = value; stop = j + 1 }
+                }
+                if let decoded { at = stop; add(decoded) }
+                else { at += 1; add("&") } // unknown or malformed: keep it as it was typed
+                continue
+            }
+            if c.isWhitespace { space = true } else { add(String(c)) }
+            at += 1
+        }
+        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

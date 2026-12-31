@@ -54,6 +54,7 @@ To run your own relay, put your team id and APNs key id in `relay/wrangler.jsonc
 | | |
 |---|---|
 | `sh dev/check.sh` | tests the JMAP client against a fake server |
+| `sh dev/uitest.sh` | taps through the iPhone app in a simulator of its own, against the same fake server; `sh dev/uitest.sh ipad` does it on an iPad |
 | `node relay/check.mjs` | tests the relay |
 | `python3 dev/fakejmap.py` | the fake server alone; sign in to `http://localhost:8765` with token `test-token` |
 | `sh dev/mac.sh` | builds the Mac app and installs it in Applications |

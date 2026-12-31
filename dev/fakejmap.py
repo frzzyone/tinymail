@@ -10,6 +10,7 @@ import zlib
 import os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
+from urllib.parse import urlparse, parse_qs
 
 PORT, TOKEN, ACCT = 8765, "test-token", "a1"
 MAX_SET = 2  # changes in one Email/set; low, so that the app has to split them
@@ -85,6 +86,9 @@ for n in range(4, 64):
 PASS = "\r\n mx.example.com;\r\n spf=pass;\r\n dmarc=pass header.from=example.com"
 emails["e2"]["header:Authentication-Results:asRaw:all"] = [PASS]
 emails["e1"]["header:Authentication-Results:asRaw:all"] = [" mx.example.com; dmarc=fail", PASS]  # the second one is the sender's own
+emails["e2"]["header:List-Unsubscribe:asRaw"] = " <mailto:leave@example.com?subject=Stop%20it&body=Please>,\r\n <http://localhost:8765/leave?u=1>"
+emails["e2"]["header:List-Unsubscribe-Post:asRaw"] = " List-Unsubscribe=One-Click"
+emails["e3"]["header:List-Unsubscribe:asRaw"] = " <mailto:leave@example.com>"
 
 # A second account on the same login. `run` points the globals at the account each call names.
 stores = {ACCT: (mailboxes, emails)}
@@ -153,6 +157,12 @@ def email_set(a, created):
         if emails.pop(eid, None):
             out["destroyed"].append(eid)
     return out
+
+
+def sent_body(e):
+    """The plain text of a mail: the value of the part its textBody names, as `add` and `email_set` store it."""
+    part = (e.get("textBody") or [{}])[0].get("partId")
+    return (e.get("bodyValues") or {}).get(part, {}).get("value")
 
 
 def submit(a, created):
@@ -252,7 +262,8 @@ def run(request):
                 result = query(a)
             elif name == "Email/get":
                 found = [emails[i] for i in reversed(a["ids"]) if i in emails]
-                result = {"list": [{k: e.get(k, []) if k.startswith("header:") else e[k] for k in a["properties"]} for e in found]}
+                result = {"list": [{k: e.get(k, [] if k.endswith(":all") else None) if k.startswith("header:") else e[k]
+                                    for k in a["properties"]} for e in found]}
             elif name == "Email/set":
                 result = email_set(a, created)
             elif name == "EmailSubmission/set":
@@ -270,8 +281,19 @@ def run(request):
 drops = 0
 garble = False
 state = 0
+left = 0  # test only: how many one-click unsubscribes arrived
 DELAY = float(os.environ.get("DELAY", 0))  # seconds before each answer, like a real network
 lock = threading.Lock()
+# The event source waits on this: the counter says the mail changed since the last event.
+changed = threading.Condition()
+change_count = 0
+
+
+def signal_changed():
+    global change_count
+    with changed:
+        change_count += 1
+        changed.notify_all()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -299,11 +321,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, png(40, 80, 200), "image/png")
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.reply(401)
+        if self.path.startswith("/events"):
+            return self.events()
         if self.path == "/jmap/session":
             base = f"http://localhost:{PORT}"
             return self.reply(200, {
                 "state": str(state),
                 "apiUrl": f"{base}/jmap/api", "downloadUrl": base + "/dl/{accountId}/{blobId}/{name}?type={type}",
+                "eventSourceUrl": f"{base}/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}",
                 "primaryAccounts": {MAIL: ACCT, SUB: ACCT}, "capabilities": {CORE: {"maxObjectsInSet": MAX_SET}, MAIL: {}, SUB: {}},
                 "accounts": {ACCT: {"name": ME["email"], "accountCapabilities": {MAIL: {}, SUB: {}}},
                              "a2": {"name": "team@example.com", "accountCapabilities": {MAIL: {}}}}})
@@ -312,13 +337,59 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, blob, "text/plain")
         self.reply(404)
 
+    def events(self):
+        """The event source (RFC 8620 section 7.3): one open text/event-stream response."""
+        query = parse_qs(urlparse(self.path).query)
+        try:
+            ping = int(query.get("ping", ["0"])[0])
+        except ValueError:
+            ping = 0
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.flush()
+        seen = change_count
+        try:
+            while True:
+                wait = ping if ping > 0 else None
+                deadline = time.monotonic() + wait if wait else None
+                with changed:
+                    while True:
+                        if change_count != seen:
+                            break
+                        if deadline is None:
+                            changed.wait()
+                        elif changed.wait(max(0.0, deadline - time.monotonic())) or time.monotonic() >= deadline:
+                            break
+                if change_count != seen:
+                    seen = change_count
+                    self.wfile.write(b'event: state\ndata: {"changed": {}}\n\n')
+                elif ping > 0:
+                    self.wfile.write(f'event: ping\ndata: {{"interval": {ping}}}\n\n'.encode())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True  # the client has gone; stop quietly
+
+
     def do_POST(self):
         time.sleep(DELAY)
-        with lock:
-            self.post()
-
-    def post(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        authorized = self.headers.get("Authorization") == f"Bearer {TOKEN}"
+        with lock:
+            self.post(body)
+        if authorized and (self.path == "/deliver"
+                           or (self.path == "/jmap/api" and b'/set"' in body)):
+            signal_changed()  # the mail changed; signal after the request has been handled
+
+    def post(self, body):
+        global drops, garble, state, left
+        # One click (RFC 8058): the sender's server knows nothing of our token, so this comes before the check below.
+        if self.path.startswith("/leave"):
+            if body == b"List-Unsubscribe=One-Click" and self.headers.get("Authorization") is None \
+                    and self.headers.get("Content-Type") == "application/x-www-form-urlencoded":
+                left += 1
+                return self.reply(200, {})
+            return self.reply(400)
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.reply(401)
         if self.path == "/deliver":  # test only: {account, id, name, subject, when, box}
@@ -327,10 +398,15 @@ class Handler(BaseHTTPRequestHandler):
             mailboxes, emails = stores[m["account"]]
             add(m["id"], {"name": m["name"], "email": "new@example.com"}, m["subject"], m["when"], html=m.get("html"), text=None if m.get("html") else "Hello", box=m.get("box", "mb-in"))
             return self.reply(200, {})
-        global drops, garble, state
         if self.path == "/change":  # test only: accounts or addresses are different now
             state += 1
             return self.reply(200, {})
+        if self.path == "/left":  # test only: how many one-click unsubscribes arrived
+            return self.reply(200, {"left": left})
+        if self.path == "/sent":  # test only: what the Sent mailbox of the first account holds, as stored
+            sent = [e for e in stores[ACCT][1].values() if "mb-se" in e["mailboxIds"]]
+            return self.reply(200, {"sent": [{"to": e.get("to"), "subject": e.get("subject"),
+                                              "body": sent_body(e)} for e in sent]})
         if self.path == "/twin":  # test only: every push subscription exists twice
             for sid, s in list(subscriptions.items()):
                 subscriptions["twin-" + sid] = {**s, "id": "twin-" + sid}

@@ -18,6 +18,7 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         expect(try JMAP.sessionURL("example.com").absoluteString == "https://example.com/.well-known/jmap", "bare host")
         await fails("plain http refused", containing: "https") { _ = try JMAP.sessionURL("http://example.com") }
         await fails("bad token", containing: "credentials") { _ = try await JMAP(server: server, username: "", secret: "no") }
+        do { _ = try await JMAP(server: server, username: "", secret: "no"); expect(false, "a bad token must fail") } catch { expect((error as? JMAPError)?.status == 401, "a refused login carries its status") }
 
         // Where a click in the Mac app leads.
         for (web, message, inbox) in [
@@ -138,7 +139,38 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         expect(reply.references == ["root@example.com", "e1@example.com"] && reply.inReplyTo == ["e1@example.com"], "threading headers")
         expect(reply.body.contains("\n> Are you free at noon?\n> I found"), "quoting")
         let quoted = html.reply(all: false, identities: ids)!.body
-        expect(quoted.hasSuffix("wrote:\n> Winter picks\n> Hello & welcome\n> See the sale"), "HTML quoting: \(quoted.debugDescription)")
+        expect(quoted.hasSuffix("wrote:\n> Winter picks\n> Hello & welcome\n> [tracker] [logo]\n> See the sale <https://example.com/sale>"), "HTML quoting: \(quoted.debugDescription)")
+        expect("<a href=\"https://x.test/a\">the sale</a>".htmlStripped == "the sale <https://x.test/a>", "link keeps its address: \("<a href=\"https://x.test/a\">the sale</a>".htmlStripped.debugDescription)")
+        expect("<a href=\"https://x.test\">https://x.test</a>".htmlStripped == "https://x.test", "link text that is the address stays plain")
+        expect("<a href=\"\">text</a>".htmlStripped == "text", "empty href stays plain")
+        expect("<a href=\"#top\">text</a>".htmlStripped == "text", "fragment href stays plain")
+        expect("<a href=\"mailto:a@x.test\">a@x.test</a>".htmlStripped == "a@x.test", "mailto equal to the text stays plain")
+        expect("<a href=\"javascript:void(0)\">text</a>".htmlStripped == "text", "javascript href stays plain")
+        expect("<ul><li>one</li><li>two</li></ul>".htmlStripped == "- one\n- two", "list items become - lines")
+        expect("a<hr>b".htmlStripped == "a\n---\nb", "hr becomes ---")
+        expect("<img alt=\"Logo\">".htmlStripped == "[Logo]", "img with alt becomes [alt]")
+        expect("<img src=\"x.png\">".htmlStripped == "" && "<img alt=\"\">".htmlStripped == "", "img without or with empty alt becomes nothing")
+        expect("&#8217;&#x2019;".htmlStripped == "’’", "numeric entities in decimal and hex")
+        expect("&hellip;&nbsp;&copy;&mdash;".htmlStripped == "… ©—", "named entities")
+        expect("&foo; &ampx".htmlStripped == "&foo; &ampx", "unknown or malformed entity stays as typed")
+        expect("&amp;lt;".htmlStripped == "&lt;", "entity decoded once only")
+        expect("a<!-- x -->b".htmlStripped == "ab", "comment dropped")
+        expect("a<!-- x".htmlStripped == "a", "unclosed comment dropped")
+        expect("<!-- a > b -->text".htmlStripped == "text", "comment with > inside dropped")
+        expect("<STYLE>p{}</STYLE>Hello".htmlStripped == "Hello", "upper-case style end found")
+        expect("<SCRIPT>x</SCRIPT>y".htmlStripped == "y" && "<HEAD>t</HEAD>hi".htmlStripped == "hi", "upper-case script and head ends found")
+        expect("<A HREF='https://x.test'>go</A>".htmlStripped == "go <https://x.test>", "upper-case tag and single-quoted href")
+        expect("<IMG ALT=Logo>".htmlStripped == "[Logo]", "unquoted attribute value")
+        expect("<table><tr><td>A</td><td>B</td></tr><tr><th>C</th><td>D</td></tr></table>".htmlStripped == "A B\nC D", "table cells kept apart")
+        expect("<blockquote>q</blockquote>after<h2>H</h2>t<div>d</div>".htmlStripped == "q\nafter\nH\nt\nd", "a block starts on its own line")
+        expect("<p>One</p><p>Two</p><ul><li>a</li></ul><p>b</p>".htmlStripped == "One\nTwo\n- a\nb", "no empty lines between blocks")
+        expect("a&#0;b &#x0;".htmlStripped == "a&#0;b &#x0;", "no NUL from an entity")
+        expect("text\n<div>d</div> after <h2>H</h2> t <div>a <div>b</div></div>".htmlStripped == "text\nd\nafter\nH\nt\na\nb", "a block after a space starts on its own line too")
+        let hostileStart = Date()
+        _ = String(repeating: "<", count: 200_000).htmlStripped
+        _ = String(repeating: "&", count: 200_000).htmlStripped
+        _ = String(repeating: "<a href=\"", count: 50_000).htmlStripped
+        expect(Date().timeIntervalSince(hostileStart) < 1.0, "hostile text stays linear")
 
         try await jmap.send(reply, drafts: "mb-dr", sent: "mb-se")
         let sent = try await mail(["inMailbox": "mb-se"])
@@ -163,6 +195,19 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         try await jmap.send(ccOnly, drafts: "mb-dr", sent: "mb-se")
         expect(true, "no To and no sender name")
         await fails("bad address refused") { _ = try Address.parse("ann@example.com, nope") }
+        // Names as other mail apps write them: a comma inside quotes belongs to the name.
+        func parsed(_ text: String) throws -> [String] { try Address.parse(text).map { "\($0.display)|\($0.email)" } }
+        expect(try parsed(#""Doe, Jane" <jane@example.com>, bo@example.com"#) == ["Doe, Jane|jane@example.com", "bo@example.com|bo@example.com"], "comma in a quoted name")
+        expect(try parsed(#""Ann \"The Boss\" Lee" <ann@example.com>"#) == [#"Ann "The Boss" Lee|ann@example.com"#], "escaped quotes in a name")
+        expect(try parsed(#""Lee; Ann" <ann@example.com>;"O'Neil, Cy"<cy@example.com>"#) == ["Lee; Ann|ann@example.com", "O'Neil, Cy|cy@example.com"], "semicolon in a quoted name")
+        expect(try parsed("Bo B <bo@example.com>;ann@example.com\n cy@example.com ,, ") == ["Bo B|bo@example.com", "ann@example.com|ann@example.com", "cy@example.com|cy@example.com"], "three kinds of separators")
+        expect(try parsed("<ann@example.com>") == ["ann@example.com|ann@example.com"] && parsed(" \n ").isEmpty, "no name, and nothing at all")
+        expect(try parsed("ann@example.com\r\nbo@example.com\r\n").count == 2, "line breaks pasted from Windows")
+        expect(try parsed("Bo \"Bobby\" B <bo@example.com>") == ["Bo Bobby B|bo@example.com"], "quotes inside a name")
+        await fails("unclosed quote refused", containing: "isn't an email address") { _ = try Address.parse(#""Doe, Jane <jane@example.com>"#) }
+        await fails("text after the address refused", containing: "isn't an email address") { _ = try Address.parse("Bo <bo@example.com> extra") }
+        await fails("two addresses without a comma refused", containing: "isn't an email address") { _ = try Address.parse("ann@example.com bo@example.com") }
+        await fails("address in quotes only refused", containing: "isn't an email address") { _ = try Address.parse(#""ann@example.com""#) }
         try await jmap.send(forward, drafts: "mb-dr", sent: "mb-se")
         let forwarded = try await mail(["inMailbox": "mb-se"])
         expect(forwarded.contains { $0.subject == "Fwd: Notes from the call" }, "forward with attachment")
@@ -279,6 +324,43 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
             _ = email.reply(all: false, identities: ids)
             expect(Date.now.timeIntervalSince(start) < 3, "hostile HTML doesn't freeze a reply (\(bad): \(Date.now.timeIntervalSince(start).formatted()) s)")
         }
+        // Leaving a mailing list.
+        func way(_ list: String?, _ post: String? = nil) -> Unsubscribe? { Unsubscribe(list: list, post: post) }
+        let click = " List-Unsubscribe=One-Click"
+        expect(way("<mailto:a@x.test>, <https://x.test/u?a=1>", click) == .oneClick(URL(string: "https://x.test/u?a=1")!), "one click wins when the mail offers it")
+        expect(way("<https://x.test/u>,\r\n <mailto:a@x.test?subject=Stop%20it&body=Now%21>") == .mail(to: "a@x.test", subject: "Stop it", body: "Now!"), "without one click, a message before a page")
+        expect(way("<mailto:a%2Bb@x.test>") == .mail(to: "a+b@x.test", subject: "Unsubscribe", body: ""), "a message with nothing given")
+        expect(way("<https://x.test/\r\n u>") == .page(URL(string: "https://x.test/u")!), "a folded address is put together")
+        expect(way("<https://x.test/u>", "list-unsubscribe=one-click ") == .oneClick(URL(string: "https://x.test/u")!), "the post header in any case")
+        expect(way("<mailto:a@x.test>", click) == .mail(to: "a@x.test", subject: "Unsubscribe", body: ""), "one click needs a web address")
+        expect(way(nil) == nil && way("") == nil && way("https://x.test/u") == nil && way("<http://x.test/u>", click) == nil && way("<mailto:?subject=x>") == nil && way("<ftp://x.test>") == nil, "nothing usable means no way")
+        expect(try await jmap.unsubscribe(id("e2")) == .oneClick(URL(string: "http://localhost:8765/leave?u=1")!), "the server's headers are read")
+        expect(try await jmap.unsubscribe(id("e3")) == .mail(to: "leave@example.com", subject: "Unsubscribe", body: ""), "a list with only an address")
+        expect(try await jmap.unsubscribe(id("e1")) == nil, "ordinary mail has no way")
+        func left() async throws -> [String: Int] {
+            var request = URLRequest(url: URL(string: server + "/left")!)
+            request.httpMethod = "POST"; request.httpBody = Data("{}".utf8)
+            request.setValue("Bearer test-token", forHTTPHeaderField: "Authorization")
+            return try JSONSerialization.jsonObject(with: try await URLSession.shared.data(for: request).0) as? [String: Int] ?? [:]
+        }
+        try await JMAP.unsubscribe(oneClick: URL(string: server + "/leave?u=1")!)
+        expect(try await left()["left"] == 1, "one click reaches the sender's server, without our login")
+        await fails("a refusal says so", containing: "refused (HTTP 401)") { try await JMAP.unsubscribe(oneClick: URL(string: server + "/nowhere")!) }
+        // News as they happen. Pings come every second here and must not count.
+        var heard = 0
+        let listening = Task { try await jmap.listen(ping: 1) { heard += 1 } }
+        try await Task.sleep(for: .milliseconds(2500))
+        expect(heard == 0, "pings aren't news")
+        _ = try await update(id("e1"), ["keywords/$flagged": true])
+        _ = try await update(id("e1"), ["keywords/$flagged": NSNull()])
+        try await Task.sleep(for: .milliseconds(500))
+        expect(heard == 2, "each change is heard at once: \(heard)")
+        listening.cancel()
+        let ended = Date.now
+        _ = await listening.result
+        expect(Date.now.timeIntervalSince(ended) < 1, "listening stops when cancelled")
+        let other = try await JMAP(server: server + "/open", username: "", secret: "test-token")
+        await fails("no event source says so", containing: "no event source") { try await other.listen {} }
         print("all good")
     }
 }

@@ -234,6 +234,9 @@ struct MessageList: View {
         }
         .navigationBarBackButtonHidden(isPicking)
         .refreshable { await store.refresh() }
+        .overlay(alignment: .topTrailing) {
+            if store.defaultIdentity != nil { KeyButton(title: "New Message", shortcut: .init("n", modifiers: .command), action: compose) }
+        }
         .toolbar {
             if isPicking {
                 ToolbarItem(placement: .topBarLeading) { Button("Cancel", systemImage: "xmark") { picked = [] } }
@@ -241,13 +244,19 @@ struct MessageList: View {
             } else {
                 ToolbarItem(placement: .primaryAction) { filterMenu }
                 if #available(iOS 26, *) { ToolbarSpacer(.fixed, placement: .primaryAction) } // two circles, not one capsule
-                if let identity = store.defaultIdentity {
+                if store.defaultIdentity != nil {
                     ToolbarItem(placement: .primaryAction) {
-                        Button("Compose", systemImage: "square.and.pencil") { store.draft = Draft(from: identity) }
+                        Button("Compose", systemImage: "square.and.pencil") { compose() }
                     }
                 }
             }
         }
+    }
+
+    /// What the Compose button and ⌘N both do.
+    private func compose() {
+        guard let identity = store.defaultIdentity else { return }
+        store.draft = Draft(from: identity)
     }
 
     /// What can be done with the picked emails. Those that can't be archived or deleted stay picked, to show that nothing happened to them.
@@ -327,7 +336,7 @@ struct UndoLabel: View {
                     .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.icon(colorScheme))
                     .padding(.horizontal, 14).padding(.vertical, 7)
                     .background(Color.icon(colorScheme).opacity(0.16), in: .capsule)
-                    .contentShape(.capsule)
+                    .padding(.vertical, 6).contentShape(.rect).padding(.vertical, -6) // 44 points to tap, the look as it was
             }
             .font(.subheadline).lineLimit(1)
             .padding(.leading, 16).padding([.trailing, .vertical], 7)
@@ -404,6 +413,9 @@ struct Reader: View {
     @State private var preview: URL?
     @State private var showsAssistant = false
     @State private var written: Draft? // by the assistant, opened once its sheet is gone
+    @State private var leaving: Unsubscribe? // how this mail's list can be left, once known
+    @State private var asksToLeave = false
+    @State private var left = false
 
     /// The list's copy, when it has one, carries the current flags.
     private var current: Email? { store.emails.first { $0.id == email?.id } ?? email }
@@ -431,10 +443,24 @@ struct Reader: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if let email, let current { actions(email, current) } }
+        .overlay(alignment: .topTrailing) { if let email, let current { keys(email, current) } }
         .quickLookPreview($preview)
         .sheet(isPresented: $showsAssistant) { if let written { store.draft = written; self.written = nil } } content: {
             if #available(iOS 26, *), let email {
                 AssistantView(email: email, identities: store.identities(of: email.accountId)) { written = $0; showsAssistant = false }
+            }
+        }
+        .task(id: email?.id) {
+            leaving = nil; left = false
+            if let email { leaving = await store.unsubscribeWay(email) }
+        }
+        .confirmationDialog("Unsubscribe from \(email?.from?.first?.display ?? "this list")?",
+                            isPresented: $asksToLeave, titleVisibility: .visible) {
+            Button("Unsubscribe", role: .destructive) {
+                Task {
+                    guard let email, let leaving, await store.unsubscribe(email, leaving) else { return }
+                    if case .oneClick = leaving { left = true } // a draft or a page is not done yet
+                }
             }
         }
     }
@@ -454,13 +480,16 @@ struct Reader: View {
                 .lineLimit(expanded ? nil : 1)
             }
             let date = email.receivedAt.formatted(date: .abbreviated, time: .shortened)
+            // The tap on the header, for VoiceOver.
             let to = Text("To \(((email.to ?? []) + (email.cc ?? [])).map(expanded ? \.email : \.display).joined(separator: ", "))")
+                .accessibilityAction(named: expanded ? "Show Names Only" : "Show Addresses") { expanded.toggle() }
+                .lineLimit(expanded ? nil : 1)
             if expanded {
                 to.font(.caption)
                 Text(date).font(.caption).foregroundStyle(.secondary)
             } else {
                 HStack {
-                    to.lineLimit(1)
+                    to // limited to one line where it is made, since it is no longer a Text
                     Spacer()
                     Text(date).foregroundStyle(.secondary).layoutPriority(1)
                 }
@@ -503,12 +532,12 @@ struct Reader: View {
                 Spacer()
                 if !identities.isEmpty {
                     HoldButton("Reply All", "arrowshape.turn.up.left.2", hold: "Reply") {
-                        store.draft = email.reply(all: true, identities: identities)
-                    } onHold: { store.draft = email.reply(all: false, identities: identities) }
+                        reply(email, all: true)
+                    } onHold: { reply(email, all: false) }
                 }
                 Spacer()
                 if !identities.isEmpty {
-                    HoldButton("Forward", "arrowshape.turn.up.right") { store.draft = email.forward(identities: identities) }
+                    HoldButton("Forward", "arrowshape.turn.up.right") { forward(email) }
                 }
             }
             .padding(.horizontal, 28)
@@ -517,6 +546,42 @@ struct Reader: View {
         }
         // For the labels: HTML mail is drawn on white, also in dark mode.
         .environment(\.colorScheme, email.hasHTML ? .light : colorScheme)
+    }
+
+    // MARK: What the glass buttons, the More menu and the keyboard all do
+
+    private func reply(_ email: Email, all: Bool) {
+        guard let draft = email.reply(all: all, identities: store.identities(of: email.accountId)) else { return }
+        store.draft = draft
+    }
+
+    private func forward(_ email: Email) {
+        guard let draft = email.forward(identities: store.identities(of: email.accountId)) else { return }
+        store.draft = draft
+    }
+
+    private func flag(_ current: Email) { store.flag([current], !current.isFlagged) }
+
+    private func toggleRead(_ current: Email) { Task { await store.setRead(current, current.isUnread) } }
+
+    /// The shortcuts, on buttons that are seen by nobody: the same actions as the buttons and menu items, under
+    /// the same conditions, so nothing here can be reached that a tap can't.
+    @ViewBuilder private func keys(_ email: Email, _ current: Email) -> some View {
+        if !store.identities(of: email.accountId).isEmpty {
+            KeyButton(title: "Reply", shortcut: .init("r", modifiers: .command)) { reply(email, all: false) }
+            KeyButton(title: "Reply to All", shortcut: .init("r", modifiers: [.command, .shift])) { reply(email, all: true) }
+            KeyButton(title: "Forward", shortcut: .init("f", modifiers: [.command, .shift])) { forward(email) }
+        }
+        if store.canArchive(current) {
+            KeyButton(title: "Archive", shortcut: .init("a", modifiers: [.command, .control])) { store.archive([current]) }
+        }
+        if store.canTrash(current) {
+            KeyButton(title: "Move to Trash", shortcut: .init(.delete, modifiers: .command)) { store.trash([current]) }
+        }
+        KeyButton(title: current.isFlagged ? "Unflag" : "Flag", shortcut: .init("l", modifiers: [.command, .shift])) { flag(current) }
+        KeyButton(title: current.isUnread ? "Mark as Read" : "Mark as Unread", shortcut: .init("u", modifiers: [.command, .shift])) {
+            toggleRead(current)
+        }
     }
 
     @ToolbarContentBuilder private func actions(_ email: Email, _ current: Email) -> some ToolbarContent {
@@ -531,15 +596,19 @@ struct Reader: View {
                     Button("Load Remote Images", systemImage: "photo") { remoteImages = true }
                 }
                 Button(current.isFlagged ? "Unflag" : "Flag", systemImage: current.isFlagged ? "flag.slash" : "flag") {
-                    store.flag([current], !current.isFlagged)
+                    flag(current)
                 }
                 Button(current.isUnread ? "Mark as Read" : "Mark as Unread", systemImage: "envelope.badge") {
-                    Task { await store.setRead(current, current.isUnread) }
+                    toggleRead(current)
                 }
                 Menu("Move To", systemImage: "folder") {
                     ForEach((store.allMailboxes[current.accountId] ?? []).filter { current.mailboxIds[$0.id] != true }) { box in
                         Button(box.name, systemImage: box.icon) { store.move(current, to: box) }
                     }
+                }
+                if leaving != nil {
+                    Button(left ? "Unsubscribed" : "Unsubscribe", systemImage: "bell.slash") { asksToLeave = true }
+                        .disabled(left)
                 }
             }
         }
@@ -583,6 +652,28 @@ struct HoldButton: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction(.default, action)
             .accessibilityActions { if let hold { Button(hold, action: onHold) } }
+    }
+}
+
+/// A button that exists for the keyboard alone: no frame of its own, nothing drawn, and out of VoiceOver's way, so
+/// no screen changes and no element is added. A `Button` in the hierarchy is what SwiftUI needs to install the
+/// shortcut at all — a plain view with `.keyboardShortcut` never fires.
+private struct KeyButton: View {
+    let title: String // what iOS shows in the list of shortcuts while ⌘ is held
+    let shortcut: KeyboardShortcut
+    let action: () -> Void
+
+    var body: some View {
+        Group {
+            Button(title, action: action)
+                .keyboardShortcut(shortcut)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityHidden(true)
     }
 }
 
@@ -727,6 +818,8 @@ struct ComposeView: View {
 
     private var fields: [String] { [to, cc, draft.subject, draft.body] }
     private var isEdited: Bool { fields != original }
+    /// An address to send to, which is all the Send button and ⇧⌘D wait for.
+    private var canSend: Bool { !(to + cc).trimmingCharacters(in: .whitespaces).isEmpty }
 
     /// Saves the message in case iOS closes the app.
     private func keep() {
@@ -769,12 +862,15 @@ struct ComposeView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     if sending { ProgressView() } else {
                         Button("Send", systemImage: "paperplane") { send() }
-                            .disabled((to + cc).trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(!canSend)
                     }
                 }
             }
             .alert("Something went wrong", isPresented: Binding { error != nil } set: { if !$0 { error = nil } }) {
             } message: { Text(error ?? "") }
+        }
+        .overlay(alignment: .topTrailing) {
+            if !sending, canSend { KeyButton(title: "Send", shortcut: .init("d", modifiers: [.command, .shift]), action: send) }
         }
         .interactiveDismissDisabled(isEdited || sending)
         .task(id: fields) {

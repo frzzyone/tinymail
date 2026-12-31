@@ -570,6 +570,31 @@ extension Email.ID {
         mailbox(role: "junk", in: email.accountId).map { email.mailboxIds[$0.id] == true } ?? false
     }
 
+    /// How to leave the list a message came from. Not in Spam: it would tell a spammer that the address is read.
+    func unsubscribeWay(_ email: Email) async -> Unsubscribe? {
+        guard !isSpam(email) else { return nil }
+        return try? await jmap?.unsubscribe(email.id) // a server that can't answer simply means no item
+    }
+
+    /// Leaves the list, or prepares what does. True when it is done or under way.
+    func unsubscribe(_ email: Email, _ way: Unsubscribe) async -> Bool {
+        switch way {
+        case .oneClick(let url):
+            do { try await JMAP.unsubscribe(oneClick: url) }
+            catch { self.error = error.localizedDescription; return false }
+        case .mail(let to, let subject, let body):
+            guard let identity = identities(of: email.accountId).first else { return false }
+            var message = Draft(from: identity)
+            message.to = [Address(name: nil, email: to)]
+            message.subject = subject
+            message.body = body
+            self.draft = message // the composer opens; the user sends it themselves, never automatically
+        case .page(let url):
+            await UIApplication.shared.open(url)
+        }
+        return true
+    }
+
     /// Replaces every mailbox the message is in; `mailbox` must be in the message's account. Used for Trash (RFC 8621 section 4.6) and explicit moves.
     func move(_ email: Email, to mailbox: Mailbox) {
         offer("Moved", "folder", [Change(id: email.id, kind: .mailboxes(["mailboxIds": [mailbox.id: true]]))])

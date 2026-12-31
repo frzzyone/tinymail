@@ -125,23 +125,41 @@ private func menuItem(_ title: String, on: Bool = false, run: @escaping () -> Vo
         didSet { UserDefaults.standard.set(unreadOnly, forKey: "unreadOnly"); Task { await refresh() } }
     }
     private var jmap: JMAP?
+    private var checks = 0 // counts refreshes, so an older answer never overwrites a newer one
+    private var refusedAt: Date? // the login was refused then; asking every minute could lock the account
+
+    private var listener: Task<Void, Never>?
+
+    /// Hears of mail at once where the server has an event source. Started anew for each login.
+    private func listen() {
+        listener?.cancel()
+        listener = Task {
+            while !Task.isCancelled {
+                try? await jmap?.listen { await refresh() }
+                try? await Task.sleep(for: .seconds(60)) // no event source, no connection, or not signed in yet
+            }
+        }
+    }
 
     init() {
-        // ponytail: asks every minute; JMAP's event source (RFC 8620 section 7.3) would hear of mail at once.
+        // Every minute, in case the server has no event source or the connection to it died quietly.
         Task { while true { await refresh(); try? await Task.sleep(for: .seconds(60)) } }
+        listen()
     }
 
     func signIn(_ account: Account) async throws {
         guard account.webPage("x") != nil else { throw JMAPError("The web address for messages isn't valid.") }
         let client = try await JMAP(server: account.server, username: account.username, secret: account.secret)
         try Keychain.save(account)
-        self.account = account; jmap = client
+        self.account = account; jmap = client; refusedAt = nil
+        listen()
         await refresh()
     }
 
     func signOut() {
         Keychain.delete()
-        account = nil; jmap = nil; emails = []; unread = 0; problem = nil; failing = false
+        account = nil; jmap = nil; emails = []; unread = 0; problem = nil; failing = false; refusedAt = nil
+        listen() // the old login's connection is closed
     }
 
     /// macOS keeps the setting, and lists the app under Login Items in System Settings.
@@ -155,6 +173,8 @@ private func menuItem(_ title: String, on: Bool = false, run: @escaping () -> Vo
     func refresh() async {
         opensAtLogin = SMAppService.mainApp.status == .enabled // it may have been changed in System Settings
         guard let account else { return }
+        if let refusedAt, refusedAt.timeIntervalSinceNow > -900 { return } // the login was refused not long ago
+        checks += 1; let mine = checks
         let unreadOnly = unreadOnly
         do {
             let client = if let jmap { jmap } else {
@@ -166,13 +186,15 @@ private func menuItem(_ title: String, on: Bool = false, run: @escaping () -> Vo
             let mail = inboxes.isEmpty ? [] : try await client.emails(inboxes.map {
                 Source(account: $0.account, filter: ["inMailbox": $0.box.id].merging(unreadOnly ? ["notKeyword": "$seen"] : [:]) { $1 })
             }, limit: 15).flatMap(\.emails).sorted { $0.receivedAt > $1.receivedAt }
-            guard self.account == account, self.unreadOnly == unreadOnly else { return } // signed out or switched meanwhile
-            jmap = client.isOutdated ? nil : client; problem = nil; failing = false
+            guard mine == checks, self.account == account, self.unreadOnly == unreadOnly else { return } // an older check, or signed out or switched meanwhile
+            jmap = client.isOutdated ? nil : client; problem = nil; failing = false; refusedAt = nil
             emails = Array(mail.prefix(15))
             unread = inboxes.reduce(0) { $0 + $1.box.unreadEmails }
-        } catch where self.account == account {
+        } catch where mine == checks && self.account == account {
             // The list stays. The next try starts from a fresh session, in case the server's details changed.
             failing = problem != nil
+            // A refusal is no passing network trouble: say so at once, and don't ask every minute.
+            if let error = error as? JMAPError, [401, 403].contains(error.status) { refusedAt = .now; failing = true }
             jmap = nil; problem = error.localizedDescription
         } catch {}
     }
