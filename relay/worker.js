@@ -43,7 +43,8 @@ export default {
 				authorization: `bearer ${await bearer(env)}`, "apns-topic": TOPIC, "apns-push-type": "alert", "apns-priority": "10",
 				"apns-expiration": String(Math.floor(Date.now() / 1000) + 86400),
 			},
-			body: JSON.stringify({ aps: { alert: { title: "Tinymail", body: text }, sound: "default", "mutable-content": 1 }, ...data }),
+			// content-available also wakes the app for a moment, so the mail is fetched before the app is opened.
+			body: JSON.stringify({ aps: { alert: { title: "Tinymail", body: text }, sound: "default", "mutable-content": 1, "content-available": 1 }, ...data }),
 		});
 		if (response.ok) return new Response(null, { status: 204 });
 		const { reason } = await response.json().catch(() => ({}));

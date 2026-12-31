@@ -4,4 +4,4 @@ Info.plist
 .DS_Store
 *.p8
 Local.xcconfig
-.wrangler/
+.cloudflare/

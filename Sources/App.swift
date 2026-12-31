@@ -17,6 +17,7 @@ import UserNotifications
             .alert("Something went wrong", isPresented: Binding { store.error != nil } set: { if !$0 { store.error = nil } }) {
             } message: { Text(store.error ?? "") }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                store.restoreDraft() // a start in the background on a locked phone could not read it
                 Task { await store.refresh() }
                 Task { await store.enablePush() } // also keeps the subscription from running out
             }
@@ -36,6 +37,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
         Task { await store.subscribe(token) }
+    }
+
+    /// The push also wakes the app (the relay sets content-available), so the new mail is there before the app is opened.
+    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+        guard application.applicationState != .active else { return .noData } // on screen: `willPresent` refreshes
+        return await store.fetchInBackground() ? .newData : .failed
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
@@ -130,8 +137,24 @@ extension Email.ID {
         return true
     }
 
+    /// A push woke the app while it was not on screen. Returns whether the server answered.
+    func fetchInBackground() async -> Bool {
+        // The phone may be locked and the saved start unreadable: then connect from scratch.
+        if jmap == nil, !restore(), let account { try? await connect(account) }
+        guard jmap != nil else { return false }
+        let before = answers
+        await refresh()
+        // The texts of the newest mail too, so it opens at once. iOS allows about 30 seconds in all; what is not
+        // there by then comes with the next check.
+        let texts = keeping
+        let limit = Task { try? await Task.sleep(for: .seconds(15)); texts?.cancel() }
+        await texts?.value
+        limit.cancel()
+        return answers != before
+    }
+
     /// Brings back the message being written when iOS closed the app. Setting nil would delete one that can't be read yet.
-    private func restoreDraft() {
+    func restoreDraft() {
         if draft == nil, let saved = Draft.load() { draft = saved }
     }
 

@@ -1,0 +1,32 @@
+{
+	"name": "tinymail-push",
+	"compatibilityDate": "2026-05-20",
+	"observability": {
+		"enabled": true,
+		"logs": {
+			"enabled": true,
+			"invocationLogs": false
+		}
+	},
+	"workersDev": true,
+	"previewUrls": false,
+	"env": {
+		"APNS_TEAM_ID": {
+			"type": "text",
+			"value": "Y9NZ58HM2S"
+		},
+		"APNS_KEY_ID": {
+			"type": "text",
+			"value": "M4FXHY55MN"
+		}
+	},
+	"manifest": {
+		"type": "complete",
+		"mainModule": "worker.js",
+		"modules": {
+			"worker.js": {
+				"type": "esm"
+			}
+		}
+	}
+}

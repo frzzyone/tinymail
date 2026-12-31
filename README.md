@@ -47,7 +47,7 @@ ASC_ISSUER_ID=App Store Connect issuer id
 
 Leave `PUSH_RELAY` empty to go without notifications. The last two are only for `dev/upload.sh`. Replace `com.frzzy.tinymail` with your own bundle id in `project.yml`, `Sources/Keychain.swift` and `relay/worker.js`, then run `xcodegen generate`.
 
-To run your own relay, put your team id and APNs key id in `relay/wrangler.jsonc`, then in `relay`: `wrangler deploy` and `wrangler secret put APNS_KEY < AuthKey_XXXX.p8`.
+To run your own relay, put your team id and APNs key id in `relay/worker.config.json`, sign in with `npx cf auth login`, then `sh relay/deploy.sh` and, once, `npx cf workers secrets update APNS_KEY --worker tinymail-push --text "$(cat AuthKey_XXXX.p8)"`.
 
 ## Scripts
 

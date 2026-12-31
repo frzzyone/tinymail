@@ -719,8 +719,8 @@ struct Snapshot: Codable {
     static let file = URL.cachesDirectory.appending(path: "start.json")
     static func load() -> Snapshot? { try? JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: file)) }
     static func delete() { try? FileManager.default.removeItem(at: file) }
-    func save() { // unreadable while the phone is locked; a save then fails and the older copy stays
-        try? JSONEncoder().encode(self).write(to: Self.file, options: [.atomic, .completeFileProtection])
+    func save() { // writable while the phone is locked (a push wakes the app then), unreadable until it is unlocked
+        try? JSONEncoder().encode(self).write(to: Self.file, options: [.atomic, .completeFileProtectionUnlessOpen])
     }
 }
 
@@ -728,7 +728,7 @@ struct Snapshot: Codable {
 /// only its keywords and mailboxes, and those come from the list. In Caches, like the snapshot.
 enum SavedMail {
     static var folder = URL.cachesDirectory.appending(path: "Mail")
-    static var protection: Data.WritingOptions = .completeFileProtection // the check turns it off, to run on a locked Mac
+    static var protection: Data.WritingOptions = .completeFileProtectionUnlessOpen // the check turns it off, to run on a locked Mac
 
     /// Ids come from the server, so nothing but the characters RFC 8620 section 1.2 allows may end up in a path.
     private static func file(_ id: Email.ID) -> URL? {

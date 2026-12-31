@@ -14,6 +14,7 @@ const change = { "@type": "StateChange", changed: { a1: { EmailDelivery: "d1" } 
 assert.equal(await post(`/${token}`, change), 204);
 assert.equal(sent.url, `https://api.push.apple.com/3/device/${token}`);
 assert.equal(sent.body.aps["mutable-content"], 1);
+assert.equal(sent.body.aps["content-available"], 1);
 assert.ok(!JSON.stringify(sent.body).includes("a1"), "nothing about the account goes to Apple");
 const [head, claims, signature] = sent.headers.authorization.replace("bearer ", "").split(".");
 assert.deepEqual(JSON.parse(Buffer.from(head, "base64url")), { alg: "ES256", kid: "KEY" });
@@ -22,6 +23,7 @@ assert.ok(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, publicK
 assert.equal(await post(`/${token}`, { "@type": "PushVerification", pushSubscriptionId: "s1", verificationCode: "c1" }), 204);
 assert.equal(sent.body.subscription + sent.body.code, "s1c1");
 assert.equal(sent.body.aps["mutable-content"], 1);
+assert.equal(sent.body.aps["content-available"], 1);
 assert.equal(sent.headers["apns-push-type"], "alert");
 
 for (const [reply, status] of [[[410, { reason: "Unregistered" }], 410], [[400, { reason: "BadDeviceToken" }], 410], [[403, { reason: "InvalidProviderToken" }], 503], [[429], 503]]) {
