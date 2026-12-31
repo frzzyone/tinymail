@@ -30,7 +30,7 @@ It has no ads or tracking code, and your login is kept in the Keychain.
 - JavaScript in mail never runs. Remote images load everywhere except in Spam, so senders can tell that you opened a message.
 - Next to each message is the sender's photo from your contacts, the company's logo or initials. Logos come straight from the sender's own domain, and only for mail your server has verified (DMARC), so the company can tell that someone looked up its logo.
 - One login at a time, with up to about eight mail accounts in it.
-- The Mac app only lists mail: you read and write in the web app. It checks once a minute and shows no notifications. JMAP has no standard for web links, so if a click opens the wrong page, sign out and enter your server's own web address when you sign in again.
+- The Mac app only lists mail: you read and write in the web app. It hears of new mail within seconds where the server offers JMAP's event stream, checks once a minute besides, and shows no notifications. JMAP has no standard for web links, so if a click opens the wrong page, sign out and enter your server's own web address when you sign in again.
 
 ## Build
 

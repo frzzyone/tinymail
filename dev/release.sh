@@ -29,3 +29,6 @@ codesign --verify --strict "$app"
 spctl -a -vv "$app"
 ditto -c -k --keepParent "$app" "$out/Tinymail.zip"
 shasum -a 256 "$out/Tinymail.zip"
+# To publish (each time with the owner's yes): push main, then
+#   gh release create v<version> build/release/Tinymail.zip --title "Tinymail <version> for Mac" --notes-file <notes> --target main
+#   gh workflow run update-casks.yml -R frzzyone/homebrew-tap   # Homebrew picks up the new release; safe to run twice
