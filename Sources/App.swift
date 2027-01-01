@@ -51,8 +51,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        // "Copy 482913" under a notification. The action opens the app, which only then may write to the clipboard.
+        if response.actionIdentifier == "copy", let code = response.notification.request.content.userInfo["code"] as? String { return copyCode(code) }
         if let id = Email.ID(response.notification) { store.open(id) }
     }
+}
+
+/// Puts a sign-in code on the clipboard for ten minutes: by then it has run out, and nothing of it is left behind.
+/// Not local only: the code is often wanted on the Mac beside the phone.
+func copyCode(_ code: String) {
+    UIPasteboard.general.setItems([["public.utf8-plain-text": code]], options: [.expirationDate: Date.now.addingTimeInterval(600)])
+    AccessibilityNotification.Announcement("Code copied").post()
 }
 
 extension Email.ID {
@@ -258,6 +267,7 @@ extension Email.ID {
         if let jmap, let device = Keychain.device { Task { try? await jmap.unsubscribe(device: device) } }
         UIApplication.shared.unregisterForRemoteNotifications() // stops them even if the server didn't hear
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        UNUserNotificationCenter.current().setNotificationCategories([]) // their titles hold sign-in codes
         tapped = nil; pending = [:]; leaving = []; marks = [:]; countdown?.cancel(); undo = nil; isOffline = false
         Keychain.delete(); Snapshot.delete()
         keeping?.cancel(); SavedMail.deleteAll()
@@ -591,6 +601,16 @@ extension Email.ID {
 
     func isSpam(_ email: Email) -> Bool {
         mailbox(role: "junk", in: email.accountId).map { email.mailboxIds[$0.id] == true } ?? false
+    }
+
+    /// The sign-in code a mail carries, for an hour after it came: by then the code has run out. Not in Spam, and not in
+    /// Sent, Drafts or Trash. `text` is the whole text of an open mail; the list has only the preview. It is only
+    /// asked for when the mail is fresh: taking the tags out of a long mail takes time.
+    func code(in email: Email, text: @autoclosure () -> String? = nil, now: Date = .now) -> String? {
+        guard now.timeIntervalSince(email.receivedAt) < 3600,
+              !["junk", "sent", "drafts", "trash"].contains(where: { role in mailbox(role: role, in: email.accountId).map { email.mailboxIds[$0.id] == true } ?? false })
+        else { return nil }
+        return SignInCode.find(subject: email.subject ?? "", text: text() ?? email.preview)
     }
 
     /// How to leave the list a message came from. Not in Spam: it would tell a spammer that the address is read.

@@ -23,6 +23,10 @@ final class TinymailUITests: XCTestCase {
     }
 
     func testMainPaths() {
+        // 0. A mail with a sign-in code arrives just now: the code is only offered for an hour.
+        deliver(["account": "a1", "id": "otp1", "name": "Sample Shop", "subject": "Your sign-in code",
+                 "when": ISO8601DateFormatter().string(from: Date()), "text": "Use 482913 to finish signing in. It expires in 10 minutes."])
+
         // 1. Sign in. No username, so the token goes on its own.
         app.launch()
         let server = app.textFields["Server"]
@@ -36,6 +40,25 @@ final class TinymailUITests: XCTestCase {
         // 3. The inbox, with the fake server's mail in it.
         XCTAssertTrue(row(subject).waitForExistence(timeout: 60), "the inbox never showed \(subject)")
         dismissAlerts(until: 4)
+
+        // 3a. The newest mail carries a sign-in code, at the end of its last line. Its row is as tall as any other,
+        // and a tap on the code copies it without opening the mail. The code is hidden from the row's own
+        // accessibility element (VoiceOver gets it as an action), so the tap goes to where it is drawn.
+        let codeRow = row("Your sign-in code")
+        XCTAssertTrue(codeRow.waitForExistence(timeout: 10), "the mail with the sign-in code is not in the list")
+        XCTAssertEqual(codeRow.frame.height, row(subject).frame.height, accuracy: 0.5, "the row with a code is not as tall as the others")
+        codeRow.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.8)).tap()
+        XCTAssertFalse(app.webViews.firstMatch.waitForExistence(timeout: 3), "the tap on the code opened the mail")
+        // What was copied: pasted with ⌘V into the To field of a new message.
+        app.activate()
+        app.typeKey("n", modifierFlags: .command)
+        let pasted = app.textFields["To"].firstMatch
+        XCTAssertTrue(pasted.waitForExistence(timeout: 10), "⌘N opened no composer")
+        pasted.tap()
+        app.typeKey("v", modifierFlags: .command)
+        XCTAssertEqual(pasted.value as? String, "482913", "the code was not copied: pasting gave \(pasted.value ?? "nothing")")
+        cancelComposer()
+        XCTAssertTrue(row(subject).waitForExistence(timeout: 10), "the composer stayed open")
 
         // 3b. The first account's inbox holds 63 mails and a page is 50, so the list has to ask for a second
         // one. A page is fetched only when the list's end is reached, so the list is scrolled there: the oldest
@@ -65,10 +88,12 @@ final class TinymailUITests: XCTestCase {
         // SpringBoard, so the tap is sent through it. If the tap did not scroll the list, swipe back instead,
         // stopping as soon as the row is there.
         XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.tap()
+        // The title is large only at the very top: the row alone can be there a little before that.
         for _ in 0..<20 {
-            if row(subject).exists { break }
+            if row(subject).exists, titled().frame.height > 30 { break }
             list.swipeDown(velocity: .fast)
         }
+        XCTAssertGreaterThan(titled().frame.height, 30, "the list is not at its very top")
         // The top is proved by the first mail's row being hittable, not by more swipes: the title's place
         // depends on where the list is scrolled, so the list must be really at its top before step 4.
         XCTAssertTrue(row(subject).waitForExistence(timeout: 10), "scrolling back to the top did not bring \(subject) back")
@@ -286,6 +311,21 @@ final class TinymailUITests: XCTestCase {
     /// What the composer's editable fields are called, for a failure that says what was there instead.
     func fieldLabels() -> String {
         (app.textFields.allElementsBoundByIndex + app.textViews.allElementsBoundByIndex).map { $0.label }.joined(separator: ", ")
+    }
+
+    /// Has the fake server take in a mail, and waits until it has.
+    func deliver(_ mail: [String: Any]) {
+        let box = SentAnswer(expectation(description: "the server took the mail"))
+        var request = URLRequest(url: URL(string: "http://localhost:8765/deliver")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer test-token", forHTTPHeaderField: "Authorization")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: mail)
+        URLSession.shared.dataTask(with: request) { _, answer, _ in
+            box.json = ["status": (answer as? HTTPURLResponse)?.statusCode ?? 0]
+            box.arrived.fulfill()
+        }.resume()
+        wait(for: [box.arrived], timeout: 30)
+        XCTAssertEqual(box.json?["status"] as? Int, 200, "the fake server did not take the mail")
     }
 
     // MARK: Helpers

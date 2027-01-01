@@ -1159,3 +1159,321 @@ extension String {
         return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+// MARK: Sign-in codes
+
+/// Finds the one-time code of a sign-in mail, by plain rules. A wrong code is worse than none: when in doubt, nil.
+enum SignInCode {
+    // MARK: - The pieces
+
+    private struct Word {
+        let start: Int
+        let end: Int // one past the last character
+        let text: String
+        let lower: String
+    }
+
+    private struct Candidate {
+        let first: Int // the word index of F
+        let last: Int // the word index of L
+        let value: String
+    }
+
+    private static let codeWords: Set<String> = ["code", "otp", "pin", "passcode", "mã"]
+
+    private static let offerTerms: [[String]] = [
+        ["discount*"], ["coupon*"], ["voucher*"], ["promo*"], ["offer*"], ["sale"], ["checkout"],
+        ["giảm", "giá"], ["khuyến", "mãi"], ["khuyến", "mại"], ["ưu", "đãi"],
+    ]
+
+    private static let beforeCode: Set<String> = [
+        "zip", "postal", "area", "country", "promo", "discount", "coupon", "voucher",
+        "referral", "qr", "error", "tracking", "booking", "order", "product",
+        "sort", "bank", "branch", "swift", "reference", "invite", "gift", "course", "tax", "item", "model", "store",
+    ]
+
+    /// "mã" is the code of anything (mã giao dịch, mã khách hàng, mã vé): it counts only with one of these after it, or the number itself.
+    private static let afterMa: Set<String> = ["xác", "otp", "pin", "bảo", "đăng", "dùng", "truy", "của", "là", "này"]
+
+    private static let signInTerms: [[String]] = [
+        ["verif*"], ["confirm*"], ["expir*"], ["authenticat*"], ["secur*"],
+        ["login"], ["signin"], ["otp"], ["2fa"],
+        ["sign", "in"], ["signing", "in"], ["log", "in"], ["logging", "in"],
+        ["one", "time"], ["two", "factor"], ["two", "step"], ["password"], ["mật", "khẩu"],
+        ["xác", "thực"], ["xác", "minh"], ["xác", "nhận"],
+        ["đăng", "nhập"], ["hết", "hạn"], ["bảo", "mật"], ["một", "lần"],
+    ]
+
+    private static let orderTerms: [[String]] = [
+        ["order*"], ["booking*"], ["reservation*"], ["invoice*"], ["receipt*"], ["tracking"],
+        ["shipment*"], ["ticket*"], ["flight*"], ["parcel*"],
+        ["đơn", "hàng"], ["hóa", "đơn"], ["hoá", "đơn"],
+        ["đặt", "chỗ"], ["đặt", "phòng"], ["đặt", "vé"],
+        ["vận", "đơn"], ["mã", "đơn"],
+    ]
+
+    private static let otherTerms: [[String]] = [
+        ["account"], ["card"], ["ending"], ["phone"], ["tel"], ["call"], ["hotline"], ["fax"],
+        ["ref"], ["reference"], ["id"], ["zip"], ["amount"], ["total"], ["price"], ["balance"],
+        ["customer"], ["member"],
+        ["tài", "khoản"], ["thẻ"], ["số", "tiền"], ["số", "dư"],
+        ["gọi"], ["điện", "thoại"], ["sđt"], ["đuôi"],
+        ["contact"], ["support"], ["helpline"], ["dial"], ["tổng", "đài"], ["liên", "hệ"],
+    ]
+
+    // MARK: - The search
+
+    static func find(subject: String, text: String) -> String? {
+        // Step 1, the characters.
+        let chars = Array((subject + "\n" + String(text.prefix(2000))).precomposedStringWithCanonicalMapping)
+        // Step 2, the words.
+        let words = wordList(chars)
+        guard !words.isEmpty else { return nil }
+        // Step 3, the offers.
+        guard !isOffer(words, chars) else { return nil }
+        // Step 4, the anchors.
+        let anchors = anchorWords(words, signIn: signInSpans(words))
+        guard !anchors.isEmpty else { return nil }
+        // Step 5, the candidates.
+        let found = candidates(words, chars)
+        // Steps 6 and 7, the score of each candidate and the choice.
+        var lowest: [String: Int] = [:]
+        for cand in found {
+            guard let kept = score(cand, words: words, chars: chars, anchors: anchors, text: text) else { continue }
+            if let old = lowest[cand.value] { lowest[cand.value] = min(old, kept) } else { lowest[cand.value] = kept }
+        }
+        let ranked = lowest.sorted { $0.value < $1.value }
+        if ranked.count > 1, ranked[1].value < ranked[0].value + 3 { return nil } // two codes about as good
+        return ranked.first?.key
+    }
+
+    // MARK: - The helpers
+
+    /// Step 2: the longest runs of letters and ASCII digits.
+    private static func wordList(_ chars: [Character]) -> [Word] {
+        var words: [Word] = []
+        var i = 0
+        while i < chars.count {
+            guard isWordChar(chars[i]) else { i += 1; continue }
+            var j = i
+            while j < chars.count, isWordChar(chars[j]) { j += 1 }
+            let text = String(chars[i..<j])
+            words.append(Word(start: i, end: j, text: text, lower: text.lowercased()))
+            i = j
+        }
+        return words
+    }
+
+    /// A term begins at word `i` when its words match the lowercased words one by one; a `*` only has to begin.
+    private static func termBegins(_ words: [Word], at i: Int, _ term: [String]) -> Bool {
+        var k = i
+        for tw in term {
+            guard k < words.count else { return false }
+            let w = words[k].lower
+            if tw.hasSuffix("*") {
+                guard w.hasPrefix(String(tw.dropLast())) else { return false }
+            } else {
+                guard w == tw else { return false }
+            }
+            k += 1
+        }
+        return true
+    }
+
+    /// Step 3: an offer mail has no code we would copy.
+    private static func isOffer(_ words: [Word], _ chars: [Character]) -> Bool {
+        for (i, w) in words.enumerated() {
+            for term in offerTerms where termBegins(words, at: i, term) { return true }
+            if isAllDigits(w.text) {
+                if w.end < chars.count, chars[w.end] == "%" { return true }
+                if w.end + 1 < chars.count, chars[w.end] == " ", chars[w.end + 1] == "%" { return true }
+            }
+        }
+        return false
+    }
+
+    /// The first word of every sign-in term, as character spans.
+    private static func signInSpans(_ words: [Word]) -> [(Int, Int)] {
+        var spans: [(Int, Int)] = []
+        for i in words.indices {
+            if signInTerms.contains(where: { termBegins(words, at: i, $0) }) {
+                spans.append((words[i].start, words[i].end))
+            }
+        }
+        return spans
+    }
+
+    /// Step 4: the code words that really belong to a sign-in.
+    private static func anchorWords(_ words: [Word], signIn: [(Int, Int)]) -> [Int] {
+        var anchors: [Int] = []
+        for (i, w) in words.enumerated() where codeWords.contains(w.lower) {
+            if w.lower == "code", i > 0, beforeCode.contains(words[i - 1].lower) { continue }
+            if w.lower == "mã", i + 1 < words.count, !afterMa.contains(words[i + 1].lower),
+               !words[i + 1].text.contains(where: isASCIIDigit) { continue }
+            for (s, e) in signIn {
+                let gap = s >= w.start ? s - w.end : w.start - e
+                if gap <= 80 {
+                    anchors.append(i)
+                    break
+                }
+            }
+        }
+        return anchors
+    }
+
+    /// Step 5: every word or chain of words that could be a code.
+    private static func candidates(_ words: [Word], _ chars: [Character]) -> [Candidate] {
+        var out: [Candidate] = []
+        var i = 0
+        while i < words.count {
+            let w = words[i]
+            if isAllDigits(w.text) {
+                // a chain of digit words, each joined to the one before by one space, no-break space or "-"?
+                var chain = [w]
+                var j = i + 1
+                while j < words.count, isAllDigits(words[j].text),
+                      words[j].start - words[j - 1].end == 1, isChainSeparator(chars[words[j - 1].end]) {
+                    chain.append(words[j])
+                    j += 1
+                }
+                if chain.count > 1 {
+                    let len = chain[0].text.count
+                    if chain.allSatisfy({ $0.text.count == len }), (2...4).contains(len),
+                       (6...8).contains(chain.reduce(0) { $0 + $1.text.count }) {
+                        out.append(Candidate(first: i, last: j - 1, value: chain.map(\.text).joined()))
+                    }
+                    i = j // either way, go on after the chain
+                    continue
+                }
+                // a plain code: 4 to 8 digits, not a year
+                let n = w.text.count
+                var isYear = false
+                if n == 4, let v = Int(w.text) { isYear = (1900...2099).contains(v) }
+                guard !isYear, (4...8).contains(n) else { i += 1; continue }
+                // a prefix of 1 to 3 capital letters, joined to it by exactly "-"?
+                var first = i
+                if i > 0, words[i - 1].end + 1 == w.start, chars[words[i - 1].end] == "-",
+                   isCapsLetters(words[i - 1].text) {
+                    first = i - 1
+                }
+                out.append(Candidate(first: first, last: i, value: w.text))
+                i += 1
+            } else if isMixedCode(w.text) {
+                out.append(Candidate(first: i, last: i, value: w.text))
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        return out
+    }
+
+    /// Step 6: the score of a candidate, or nil when it is not a code.
+    private static func score(_ cand: Candidate, words: [Word], chars: [Character], anchors: [Int], text: String) -> Int? {
+        let a = words[cand.first].start
+        let b = words[cand.last].end
+        // 1. the character before it.
+        if a > 0 {
+            let before = chars[a - 1]
+            if "-_#+$€£¥₫/\\@=".contains(before) || before.isNumber { return nil } // isNumber: a digit that is not ASCII, so this is half a number
+            // A hidden number ("•••• 4821", "******4821") is where a code was sent, not the code.
+            if let shown = chars[..<a].last(where: { !$0.isWhitespace }), "*•●".contains(shown) { return nil }
+            if ".,:".contains(before), a >= 2, isASCIIDigit(chars[a - 2]) { return nil }
+        }
+        // 2. the character after it.
+        if b < chars.count {
+            let after = chars[b]
+            if "-_/\\@=%$€£¥₫".contains(after) || after.isNumber { return nil }
+            if ".,:".contains(after), b + 1 < chars.count, isASCIIDigit(chars[b + 1]) { return nil }
+        }
+        // 3. web and mail addresses.
+        var s = a
+        while s > 0, !chars[s - 1].isWhitespace { s -= 1 }
+        var e = b
+        while e < chars.count, !chars[e].isWhitespace { e += 1 }
+        let piece = String(chars[s..<e]).lowercased()
+        if piece.contains("@") || piece.contains("://") || piece.contains("www.") { return nil }
+        // Money ("500000 VND", "USD 500000"), and Vietnam's hotlines (1800…, 1900…).
+        for k in [cand.first - 1, cand.last + 1] where words.indices.contains(k) {
+            if ["đ", "vnd", "vnđ", "đồng", "usd", "eur"].contains(words[k].lower) { return nil }
+        }
+        if cand.value.count == 8, cand.value.hasPrefix("1800") || cand.value.hasPrefix("1900") { return nil }
+        // 4. numbers of an order.
+        if cand.first > 0 {
+            for k in max(0, cand.first - 6)...(cand.first - 1) {
+                if orderTerms.contains(where: { termBegins(words, at: k, $0) }) { return nil }
+            }
+        }
+        if cand.last + 1 < words.count {
+            for k in (cand.last + 1)...min(words.count - 1, cand.last + 3) {
+                if orderTerms.contains(where: { termBegins(words, at: k, $0) }) { return nil }
+            }
+        }
+        // 5. numbers of something else.
+        var k = cand.first - 1
+        var looked = 0
+        while k >= 0, looked < 4 {
+            if codeWords.contains(words[k].lower) { break } // a code word: keep the candidate
+            if otherTerms.contains(where: { termBegins(words, at: k, $0) }) { return nil }
+            k -= 1
+            looked += 1
+        }
+        // 6. cut off.
+        if text.count >= 100, cand.last == words.count - 1 { return nil }
+        // 7. too far from every anchor.
+        var best: Int?
+        for anchor in anchors {
+            if anchor < cand.first {
+                let count = cand.first - anchor - 1
+                if count <= 10 { best = min(best ?? .max, count) }
+            } else if anchor > cand.last {
+                let count = anchor - cand.last - 1
+                if count <= 6 { best = min(best ?? .max, count + 3) }
+            }
+        }
+        guard var kept = best else { return nil }
+        // alone on its line?
+        var ls = a
+        while ls > 0, !chars[ls - 1].isNewline { ls -= 1 } // isNewline: "\r\n" is one Character, and not equal to "\n"
+        var le = b
+        while le < chars.count, !chars[le].isNewline { le += 1 }
+        var alone = true
+        for x in ls..<a where isWordChar(chars[x]) { alone = false; break }
+        if alone {
+            for x in b..<le where isWordChar(chars[x]) { alone = false; break }
+        }
+        if alone { kept -= 3 }
+        return kept
+    }
+
+    private static func isWordChar(_ c: Character) -> Bool { c.isLetter || isASCIIDigit(c) }
+
+    // Not ("0"..."9").contains(c): that compares as text, and lets "1️⃣" and a digit with an accent through.
+    private static func isASCIIDigit(_ c: Character) -> Bool { c.isASCII && c.isNumber }
+
+    private static func isAllDigits(_ text: String) -> Bool { !text.isEmpty && text.allSatisfy { isASCIIDigit($0) } }
+
+    private static func isChainSeparator(_ c: Character) -> Bool { c == " " || c == "\u{a0}" || c == "-" }
+
+    private static func isCapsLetters(_ text: String) -> Bool {
+        (1...3).contains(text.count) && text.allSatisfy { $0.isASCII && $0.isUppercase }
+    }
+
+    /// 6 to 8 characters of capital letters and digits, with at least one of each, not a name of an offer.
+    private static func isMixedCode(_ text: String) -> Bool {
+        guard (6...8).contains(text.count) else { return false }
+        var hasDigit = false
+        var letters = 0
+        for c in text {
+            if isASCIIDigit(c) { hasDigit = true }
+            else if c.isASCII && c.isUppercase { letters += 1 }
+            else { return false }
+        }
+        guard hasDigit, letters > 0 else { return false }
+        if letters >= 3 { // 3 or more letters followed only by digits: WINTER25, SAVE10
+            let rest = text.drop(while: { !isASCIIDigit($0) })
+            if !rest.isEmpty, rest.allSatisfy(isASCIIDigit) { return false }
+        }
+        return true
+    }
+}

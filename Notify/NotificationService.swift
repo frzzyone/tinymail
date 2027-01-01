@@ -53,7 +53,27 @@ nonisolated final class NotificationService: UNNotificationServiceExtension, @un
             content.badge = news.unread as NSNumber
             content.threadIdentifier = email.accountId
             content.userInfo = ["account": email.accountId, "email": email.emailId]
+            if Date.now.timeIntervalSince(email.receivedAt) < 3600, let code = SignInCode.find(subject: email.subject ?? "", text: email.preview) {
+                content.body = "\(code) · \(email.title)"
+                content.categoryIdentifier = "code-\(code)"
+                content.userInfo["code"] = code
+            }
             return content
+        }
+        // "Copy 482913": an action's title is fixed in its category, so each code gets a category of its own. Setting
+        // them replaces them all: those of notifications still shown are kept, the rest (older codes) go.
+        let codes = contents.compactMap { $0.userInfo["code"] as? String }
+        if !codes.isEmpty {
+            let center = UNUserNotificationCenter.current()
+            let shown = Set(await center.deliveredNotifications().map(\.request.content.categoryIdentifier))
+            let kept = await center.notificationCategories().filter { shown.contains($0.identifier) }
+            // Foreground: it opens the app, because iOS may refuse the clipboard to an app that is not on screen.
+            center.setNotificationCategories(kept.union(codes.map { code in
+                UNNotificationCategory(identifier: "code-\(code)", actions: [
+                    UNNotificationAction(identifier: "copy", title: "Copy \(code)", options: .foreground, icon: .init(systemImageName: "doc.on.doc")),
+                ], intentIdentifiers: [])
+            }))
+            _ = await center.notificationCategories() // read back, so they are in place before the notification shows
         }
         guard let newest = contents.first else {
             // Nothing for the inbox: a copy of sent mail, or Spam. No banner or sound, but it needs a text, or the push's own shows.

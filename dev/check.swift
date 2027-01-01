@@ -38,6 +38,94 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
             && !JMAPError(["type": "notFound"]).isTemporary, "temporary errors told apart")
         let older = try JSONDecoder().decode(Account.self, from: Data(#"{"server":"s","username":"u","secret":"x"}"#.utf8))
         expect(older == Account(server: "s", username: "u", secret: "x"), "a login saved by an older version still loads")
+        // Sign-in codes: what is offered for copying, and what only looks like one.
+        let long = "We received a request to sign in to your Sample Shop account from a new device near Example City. "
+        let codes: [(subject: String, text: String, code: String?)] = [
+            ("Your sign-in code", "Use 482913 to finish signing in. It expires in 10 minutes.", "482913"),
+            ("Mã xác thực của bạn", "Mã OTP của bạn là 70 52 18. Không chia sẻ mã này.", "705218"),
+            ("Sample Shop", "Your verification code is 482-913.", "482913"),
+            ("G-482913 is your Sample verification code", "Hello", "482913"),
+            ("Confirm your email", "Enter the code X7K2P9 to confirm your address.", "X7K2P9"),
+            ("731904 is your Sample Shop login code", "", "731904"),
+            ("Mã xác thực".decomposedStringWithCanonicalMapping, "Mã xác thực của bạn là 264801.".decomposedStringWithCanonicalMapping, "264801"),
+            ("YOUR ONE-TIME PASSCODE", "PASSCODE: 5310", "5310"),
+            ("Sample Shop sign-in", long + "Your verification code is 482913. If this was not you, change your password now and tell us what hap", "482913"),
+            ("Your sign-in code", "Hello,\n\nUse this code to finish signing in:\n\n482913\n\nIt expires in 10 minutes. If you didn't ask for it, you can ignore this email.", "482913"),
+            ("Verify your account", "Your verification code is 660127. Or open https://id.example.com/verify?t=99887766 to continue.", "660127"),
+            ("Ngân hàng Mẫu", "Mã OTP giao dịch của bạn là 705218 để thanh toán đơn hàng 88231 số tiền 150.000đ. Mã hết hạn sau 5 phút.", "705218"),
+            ("Sample Bank security", "Your one-time PIN is 4471. Never share it with anyone.", "4471"),
+            ("Sign in to Sample Cloud", "Enter this verification code to sign in: 39405512", "39405512"),
+            ("Đăng nhập Mẫu", "482913 là mã xác minh của bạn.", "482913"),
+            ("Your login code", "On 31/12/2026 at 10:30 you asked to log in. Your code: 907415. © 2026 Sample Inc.", "907415"),
+            ("Security code", "Your security code is 482 913. It expires soon.", "482913"),
+            ("Confirm sign-in", "Sample\nYour code\n118204\nVerify <https://example.com/v/555666>", "118204"),
+            ("Sample", "Your OTP is 310477.", "310477"),
+            ("Hello from Sample", "Your Sample account verification code is 552190.", "552190"),
+            ("FB-48291 is your Sample confirmation code", "", "48291"),
+            ("Booking 55120934 confirmed", "Your seats are 14 and 15 in coach 3.", nil),
+            ("Your booking confirmation code", "Your booking is confirmed. Confirmation code: X7K2P9AB", nil),
+            ("55120934 is your booking confirmation code", "Have a good trip.", nil),
+            ("Your invoice is ready", "Invoice 48291 for December is ready. Please confirm the security code on file.", nil),
+            ("Your discount code inside", "Use code 482913 at the till before it expires.", nil),
+            ("Members only", "Confirm your spot: code 771204 gives you 20% off today.", nil),
+            ("Ưu đãi cuối năm", "Nhập mã 482913 để xác nhận giảm giá cho bạn.", nil),
+            ("Confirm your details", "Your verification code policy was updated in 2025.", nil),
+            ("Verify your callback", "To get your code, call 18001234 and confirm your name.", nil),
+            ("Security notice", "We never ask for your PIN. Hotline: 1900 6868.", nil),
+            ("Xác thực tài khoản", "Cần hỗ trợ về mã OTP? Gọi +84 90 123 4567.", nil),
+            ("Verify your email", "Click to verify, no code needed: https://example.com/verify/482913", nil),
+            ("Your sign-in code", "We sent the code to 482913@example.com. Check that inbox.", nil),
+            ("Your login codes", "Your login code is 482913. Your backup code is 771204.", nil),
+            ("Happy shopping", "Your shopping basket 482913 is secured and saved.", nil),
+            ("Cảm ơn bạn", "Chúng tôi mãi xác nhận số 482913 của bạn.", nil),
+            ("Order update", "Thanks for your order 482913. Please verify the code on the box.", nil),
+            ("Security deposit", "Your code for the deposit: pay $4821 today to confirm.", nil),
+            ("Xác nhận thanh toán", "Mã giao dịch đã xác nhận. Số tiền 150000 VND.", nil),
+            ("Confirm your appointment", "Your confirmation code will arrive on 12.31.2026 at 10:30.", nil),
+            ("Security alert", "A new sign-in used the card ending in 4821. Your PIN was not changed.", nil),
+            ("Sample Shop sign-in", long + "Your verification code is 4829", nil),
+            ("Confirm your address", "Please confirm your zip code 90210 for security.", nil),
+            ("Confirm your subscription", "Use code WINTER25 to confirm your plan today.", nil),
+            ("Security check passed", "Your parcel code: tracking number 48291377.", nil),
+            ("Your code", "The code is 482913.", nil),
+            ("Verify your transfer", "Use code 4829137755 to verify.", nil),
+            ("Bảo mật tài khoản", "Mã PIN của tài khoản 10293847 đã được thay đổi.", nil),
+            ("Mã đơn hàng của bạn", "Xác nhận mã đơn 482913 đã được giao.", nil),
+            ("Sign in", "the code x7k2p9 is not in capitals", nil),
+            ("Your sign-in code", "ORDER-482913", nil),
+            ("Sign in code", "482913\n771204", nil),
+        ]
+        for mail in codes {
+            let found = SignInCode.find(subject: mail.subject, text: mail.text)
+            expect(found == mail.code, "code: \(mail.subject) / \(mail.text.prefix(30).replacing("\n", with: " ")) -> \(found ?? "none")")
+        }
+        let moreCodes: [(subject: String, text: String, code: String?)] = [
+            ("Xác nhận giao dịch", "Mã giao dịch: 12345678. Vui lòng xác nhận trong 24 giờ.", nil),
+            ("Your bank details", "For your security, check your sort code 40-47-84 and account number 12345678.", nil),
+            ("Verify it's you", "Enter the verification code we sent to •••• 4821.", nil),
+            ("Verify it's you", "We sent a verification code to ******4821.", nil),
+            ("Ngân hàng Mẫu", "Mã OTP cho giao dịch 500000 VND là 705218.", "705218"),
+            ("Ngân hàng Mẫu", "Quý khách đang thực hiện giao dịch 500000 VND. Mã OTP: 705218", "705218"),
+            ("Cảnh báo bảo mật", "Không chia sẻ mã OTP cho bất kỳ ai. Tổng đài 1900 1234.", nil),
+            ("Security tip", "We will never ask for your PIN or code. Questions? Contact support 18005550.", nil),
+            ("Course update", "Course code CS101A2 confirmed for the spring term. Login to view.", nil),
+            ("Sample: mã xác nhận", "Nhập mã 482913 để đăng nhập.", "482913"),
+            ("Sample Shop", "Use this code to reset your password: 482913", "482913"),
+            ("Đặt lại mật khẩu", "Mã của bạn là 482913.", "482913"),
+            ("Sign in", "Your code\r\n482913\r\nRequest 771204 was made today.", "482913"),
+            ("Sign in", "Your code: B́12345 or 4́82913", nil),
+            ("Sign in", "Your code: 1️⃣23456", nil),
+        ]
+        for mail in moreCodes {
+            let found = SignInCode.find(subject: mail.subject, text: mail.text)
+            expect(found == mail.code, "more code: \(mail.subject) / \(mail.text.prefix(30).replacing("\r\n", with: " ")) -> \(found ?? "none")")
+        }
+        // Mail can be hostile and the list asks for every fresh row: long text must cost next to nothing.
+        let codesStart = Date()
+        for hostile in ["code 482913 verify ", "12 34 56 ", "mã OTP 70 52 18 order ", "4821-", "a1 "] {
+            _ = SignInCode.find(subject: "Your sign-in code", text: String(repeating: hostile, count: 50_000))
+        }
+        expect(Date().timeIntervalSince(codesStart) < 1, "codes are found quickly")
 
         let jmap = try await JMAP(server: server, username: "", secret: "test-token") // also follows the redirect
         let ids = try await jmap.identities()

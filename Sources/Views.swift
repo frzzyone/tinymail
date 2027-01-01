@@ -382,23 +382,88 @@ struct MessageRow: View {
         }
         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
         .accessibilityElement(children: .combine)
+        .accessibilityActions { if let code = store.code(in: email) { Button("Copy code \(code)") { copyCode(code) } } }
     }
 
     private var text: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(who).font(.headline).fontWeight(email.isUnread ? .bold : .regular)
-                Spacer()
-                if email.isFlagged { Image(systemName: "flag.fill").foregroundStyle(.orange).accessibilityLabel("Flagged") }
-                if email.hasAttachment { Image(systemName: "paperclip").accessibilityLabel("Has attachment") }
-                TimelineView(.everyMinute) { Text(email.receivedAt.inList(now: max($0.date, .now))) }
+        // One clock for the date and for the code, which goes when the mail is an hour old.
+        TimelineView(.everyMinute) { clock in
+            let now = max(clock.date, .now)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(who).font(.headline).fontWeight(email.isUnread ? .bold : .regular)
+                    Spacer()
+                    if email.isFlagged { Image(systemName: "flag.fill").foregroundStyle(.orange).accessibilityLabel("Flagged") }
+                    if email.hasAttachment { Image(systemName: "paperclip").accessibilityLabel("Has attachment") }
+                    Text(email.receivedAt.inList(now: now))
+                }
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+                Text(email.title).font(.subheadline)
+                HStack(spacing: 8) {
+                    Text(email.preview.replacing("\n", with: " ")).font(.subheadline).foregroundStyle(.secondary)
+                    if let code = store.code(in: email, now: now) {
+                        Spacer(minLength: 0)
+                        CodeChip(code: code)
+                    }
+                }
             }
-            .font(.subheadline)
-            .foregroundStyle(.primary)
-            Text(email.title).font(.subheadline)
-            Text(email.preview.replacing("\n", with: " ")).font(.subheadline).foregroundStyle(.secondary)
+            .lineLimit(1)
         }
-        .lineLimit(1)
+    }
+}
+
+/// A sign-in code at the end of a row's last line. A tap copies it without opening the mail.
+private struct CodeChip: View {
+    let code: String
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copied = false
+
+    var body: some View {
+        Button { copyCode(code); copied = true } label: {
+            HStack(spacing: 4) {
+                // The tick takes the icon's place, so the width stays.
+                Image(systemName: "doc.on.doc").opacity(copied ? 0 : 1).overlay { if copied { Image(systemName: "checkmark") } }
+                Text(code).monospacedDigit()
+            }
+            .font(.footnote.weight(.semibold)).foregroundStyle(Color.icon(colorScheme))
+            .padding(.horizontal, 9).padding(.vertical, 3)
+            .background(Color.icon(colorScheme).opacity(0.18), in: .capsule)
+        }
+        .buttonStyle(.borderless) // in a list, any other style hands the tap to the row
+        // 44 points to tap, and lower than the line it is in: no row grows or shrinks when it comes or goes.
+        .padding(.vertical, 10).contentShape(.rect).padding(.vertical, -14)
+        .fixedSize()
+        .sensoryFeedback(.success, trigger: copied) { _, now in now }
+        .task(id: copied) { if copied, (try? await Task.sleep(for: .seconds(2))) != nil { copied = false } }
+        .accessibilityHidden(true) // VoiceOver gets it as an action of the row
+    }
+}
+
+/// Floats like UndoLabel, over an open mail that carries a sign-in code.
+struct CodeLabel: View {
+    let code: String
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Label(code, systemImage: "key").monospacedDigit().accessibilityLabel("Sign-in code \(code)")
+            Button { copyCode(code); copied = true } label: {
+                // As wide as the longer word, so nothing moves when it changes.
+                Text("Copied").hidden().overlay { Text(copied ? "Copied" : "Copy") }
+            }
+            .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.icon(colorScheme))
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(Color.icon(colorScheme).opacity(0.16), in: .capsule)
+            .padding(.vertical, 6).contentShape(.rect).padding(.vertical, -6) // 44 points to tap, the look as it was
+            .accessibilityLabel(copied ? "Copied" : "Copy code")
+        }
+        .font(.subheadline).lineLimit(1)
+        .padding(.leading, 16).padding([.trailing, .vertical], 7)
+        .modifier(Glass(shape: .capsule)).padding(.bottom, 10)
+        .sensoryFeedback(.success, trigger: copied) { _, now in now }
+        .task(id: copied) { if copied, (try? await Task.sleep(for: .seconds(2))) != nil { copied = false } }
     }
 }
 
@@ -416,6 +481,7 @@ struct Reader: View {
     @State private var leaving: Unsubscribe? // how this mail's list can be left, once known
     @State private var asksToLeave = false
     @State private var left = false
+    @State private var code: String? // the sign-in code this mail carries, if it is fresh
 
     /// The list's copy, when it has one, carries the current flags.
     private var current: Email? { store.emails.first { $0.id == email?.id } ?? email }
@@ -429,7 +495,7 @@ struct Reader: View {
                     // Remote images tell the sender the mail was opened. Spammers shouldn't learn that.
                     MessageBody(html: email.page(remoteImages: remoteImages || !store.isSpam(email)), paper: email.hasHTML ? .white : .clear,
                                 // The last lines can scroll clear of the buttons.
-                                bottom: 72 + (store.isOffline ? OfflineLabel.floating : 0)) { key in
+                                bottom: 72 + (store.isOffline ? OfflineLabel.floating : 0) + (code == nil ? 0 : OfflineLabel.floating)) { key in
                         guard let jmap = store.jmap, let part = email.image(key) else { throw URLError(.fileDoesNotExist) }
                         return (try await jmap.data(part, account: email.accountId), part.type)
                     }
@@ -452,6 +518,7 @@ struct Reader: View {
         }
         .task(id: email?.id) {
             leaving = nil; left = false
+            code = email.flatMap { store.code(in: $0, text: $0.plainText) } // once: its text is long, and never changes
             if let email { leaving = await store.unsubscribeWay(email) }
         }
         .confirmationDialog("Unsubscribe from \(email?.from?.first?.display ?? "this list")?",
@@ -521,6 +588,7 @@ struct Reader: View {
         return VStack(spacing: 0) {
             if store.isOffline { OfflineLabel().float() }
             UndoLabel()
+            if let code { CodeLabel(code: code) }
             HStack {
                 if store.canArchive(current) {
                     HoldButton("Archive", "archivebox", hold: store.canTrash(current) ? "Delete" : nil) {

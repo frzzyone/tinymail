@@ -7,6 +7,7 @@ A small, fast mail app for iPhone, iPad and the Mac menu bar, for people whose m
 - **One inbox for everything.** Every mail account of your login in a single list, and search across all your mail. A filter shows only what is unread, flagged or has attachments.
 - **Opens at once.** The iPhone app shows your inbox as you left it, then catches up with the server. Your newest and unread inbox messages are kept on the phone, so they open without waiting.
 - **The usual jobs, close at hand.** Reply, forward, archive, delete, flag and move. Hold a sender's picture to pick several emails at once, and undo if it was a mistake. An unfinished message is still there if iOS closes the app.
+- **Sign-in codes, one tap away.** A mail with a one-time code shows it in the list, in the mail and in the notification, ready to copy. The phone finds it by itself, in English and Vietnamese, and offers it for an hour.
 - **An assistant that keeps your mail on the phone.** It sums up a message, lists what you are asked to do and drafts a reply for you to check. It uses Apple Intelligence on the device, so it needs iOS 26 and an iPhone or iPad that has it.
 - **Notifications without handing over your mail.** They show the sender and subject, but the relay that passes them on only learns that something changed. This needs a relay of your own, see below.
 - **Your newest mail in the Mac menu bar.** The latest 15 messages, or only the unread ones. A click opens the message in your mail server's web app.

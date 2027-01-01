@@ -392,11 +392,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400)
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.reply(401)
-        if self.path == "/deliver":  # test only: {account, id, name, subject, when, box}
+        if self.path == "/deliver":  # test only: {account, id, name, subject, when, box, html or text}
             m = json.loads(body)
             global mailboxes, emails
             mailboxes, emails = stores[m["account"]]
-            add(m["id"], {"name": m["name"], "email": "new@example.com"}, m["subject"], m["when"], html=m.get("html"), text=None if m.get("html") else "Hello", box=m.get("box", "mb-in"))
+            add(m["id"], {"name": m["name"], "email": "new@example.com"}, m["subject"], m["when"], html=m.get("html"), text=None if m.get("html") else m.get("text", "Hello"), box=m.get("box", "mb-in"))
             return self.reply(200, {})
         if self.path == "/change":  # test only: accounts or addresses are different now
             state += 1
