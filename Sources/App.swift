@@ -18,6 +18,7 @@ import UserNotifications
             } message: { Text(store.error ?? "") }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 store.restoreDraft() // a start in the background on a locked phone could not read it
+                store.showNews() // now, not when the server answers: the mail of a notification is there as the app appears
                 Task { await store.refresh() }
                 Task { await store.enablePush() } // also keeps the subscription from running out
             }
@@ -141,6 +142,7 @@ extension Email.ID {
         genuine = saved.genuine; checked = genuine
         showStart()
         list = MailList(sources, showing: saved.emails); loaded = query
+        showNews()
         if let id = tapped { tapped = nil; open(id) }
         Task { await resync() }
         return true
@@ -233,6 +235,9 @@ extension Email.ID {
         // Nothing changes if loading fails.
         async let boxes = client.mailboxes(), senders = client.identities()
         let (mailboxes, identities) = try await (boxes, senders)
+        // A push started the app on a locked phone and this with it; then the app was opened and showed its saved
+        // start. Going on would empty that list and close the mail a tapped notification opened.
+        guard jmap == nil else { return }
         isLive = true
         jmap = client; allMailboxes = mailboxes; self.identities = identities
         restoreDraft()
@@ -268,7 +273,7 @@ extension Email.ID {
         UIApplication.shared.unregisterForRemoteNotifications() // stops them even if the server didn't hear
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         UNUserNotificationCenter.current().setNotificationCategories([]) // their titles hold sign-in codes
-        tapped = nil; pending = [:]; leaving = []; marks = [:]; countdown?.cancel(); undo = nil; isOffline = false
+        tapped = nil; pending = [:]; leaving = []; marks = [:]; countdown?.cancel(); undo = nil; isOffline = false; announced = nil
         Keychain.delete(); Snapshot.delete()
         keeping?.cancel(); SavedMail.deleteAll()
         genuine = []; checked = []; Avatars.shared.deleteAll()
@@ -325,7 +330,21 @@ extension Email.ID {
         }
     }
 
+    /// Shows the mail a notification announced before the server has answered: NotificationService left its rows in
+    /// the Keychain. Each is shown once, in the list it belongs in. Counted as a change, so that an answer asked for
+    /// before this is asked for again: the next answer has then overtaken these rows, and `refresh` says so.
+    func showNews() {
+        guard let account else { return }
+        let news = Keychain.news(for: account).filter { $0.receivedAt > announced ?? .distantPast }
+        guard let newest = news.map(\.receivedAt).max() else { return }
+        announced = newest; changes += 1
+        if loaded == query { list.insert(news, in: sources) }
+    }
+    /// When the newest mail arrived that `showNews` has taken from the Keychain and the server has not overtaken yet.
+    private var announced: Date?
+
     func refresh() async {
+        showNews() // before asking, on every way here: the answer is then newer than the news
         let sources = sources
         guard let jmap, !sources.isEmpty else { return }
         let wanted = query, before = changes
@@ -343,6 +362,8 @@ extension Email.ID {
             isLive = true
             allMailboxes = boxes; list = fresh; loaded = wanted
             isOffline = false; answers += 1
+            // Asked for after `showNews`: its rows are in this answer, or read or gone since. Never again from the Keychain.
+            if let announced { Keychain.seen = announced; self.announced = nil }
             save(); keepMail()
             Task { await checkSenders() }
             done = true
@@ -413,7 +434,7 @@ extension Email.ID {
 
     // MARK: Changes. They show at once, and are taken back if the server keeps refusing.
 
-    /// How many have been made, so a refresh can tell whether it was overtaken.
+    /// How many have been made, and how often `showNews` found news, so a refresh can tell whether it was overtaken.
     private var changes = 0
 
     /// One email's change, not yet confirmed by the server.

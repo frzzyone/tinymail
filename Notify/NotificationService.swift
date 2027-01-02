@@ -45,6 +45,10 @@ nonisolated final class NotificationService: UNNotificationServiceExtension, @un
         if await renewal != nil { Keychain.renewed = .now } // before the notification shows: iOS may stop this right after
         // Asked again: another push may have announced some of it while this one was waiting for the server.
         let mail = news.mail.filter { $0.receivedAt > Keychain.notified ?? .distantPast }
+        // For the app, which shows these rows when it is opened, before the server has answered it. Read and written
+        // without a pause in between, so that pushes in a row each add theirs.
+        // Not if the user signed out meanwhile: signing out has deleted them.
+        if !mail.isEmpty, Keychain.load() == account { Keychain.add(news: mail, for: account) }
         let contents = mail.map { email in
             let content = UNMutableNotificationContent()
             content.title = email.from?.first?.display ?? "New mail"

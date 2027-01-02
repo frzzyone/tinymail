@@ -690,6 +690,21 @@ struct MailList {
         emails += waiting.prefix { $0.receivedAt >= horizon }
         waiting.removeAll { $0.receivedAt >= horizon }
     }
+
+    /// Puts mail that is known before its page was asked for where it belongs by date: what a notification announced.
+    /// Only mail of a mailbox that one of `sources` shows whole (a search or a filter might not match it), not yet in
+    /// the list (whose own copy is newer), and not older than the last row, which is as far as the list is known.
+    /// Returns whether anything was added.
+    @discardableResult mutating func insert(_ news: [Email], in sources: [Source]) -> Bool {
+        var known = Set((emails + waiting).map(\.id))
+        let count = emails.count, end = emails.last?.receivedAt ?? .distantPast
+        for email in news where email.receivedAt >= end && sources.contains(where: {
+            $0.account == email.accountId && $0.filter.count == 1 && email.mailboxIds[$0.filter["inMailbox"] as? String ?? ""] == true
+        }) && known.insert(email.id).inserted {
+            emails.insert(email, at: emails.firstIndex { $0.receivedAt < email.receivedAt } ?? emails.endIndex)
+        }
+        return emails.count != count
+    }
 }
 
 /// What the app shows first when it starts, so it needn't wait for the server. Holds mail previews but no credentials.

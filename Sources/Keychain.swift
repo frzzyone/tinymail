@@ -25,6 +25,28 @@ struct Account: Codable, Equatable {
     }
 }
 
+/// Mail a notification announced, as rows for the list: the app shows them when it is opened, before the server has
+/// answered it. No texts, and a bound on what the Keychain holds: the newest ten, each under 16 KB.
+struct News: Codable {
+    private let owner: String, mail: [Email], accounts: [String] // Email's own JSON leaves the account out
+
+    /// `new` on top of what was `kept`, each mail once.
+    init(_ new: [Email], kept: [Email] = [], for account: Account) {
+        owner = Self.owner(account)
+        let all = new + kept.filter { old in !new.contains { $0.id == old.id } }
+        mail = Array(all.filter { ((try? JSONEncoder().encode($0))?.count ?? .max) < 16_384 }.sorted { $0.receivedAt > $1.receivedAt }.prefix(10))
+        accounts = mail.map(\.accountId)
+    }
+
+    /// Nothing for another login: account ids are only unique within one server.
+    func emails(for account: Account) -> [Email] {
+        guard owner == Self.owner(account) else { return [] }
+        return zip(mail, accounts).map { var email = $0; email.accountId = $1; return email }
+    }
+
+    private static func owner(_ account: Account) -> String { account.username + "\n" + account.server }
+}
+
 /// What the app and its notification extension both need, as JSON in generic-password items.
 enum Keychain {
     private static func item(_ key: String) -> [CFString: Any] {
@@ -52,7 +74,25 @@ enum Keychain {
         set { try? write(newValue, "renewed") }
     }
 
-    static func delete() { for key in ["account", "notified", "device", "renewed"] { SecItemDelete(item(key) as CFDictionary) } }
+    /// Mail that notifications announced and that no answer of the server to the app has overtaken yet (`seen`).
+    static func news(for account: Account) -> [Email] {
+        let seen = seen ?? .distantPast
+        return (read("news") as News?)?.emails(for: account).filter { $0.receivedAt > seen } ?? []
+    }
+
+    /// NotificationService adds what it is about to announce. Only it writes this, and only the app writes `seen`.
+    static func add(news mail: [Email], for account: Account) {
+        try? write(News(mail, kept: news(for: account), for: account), "news") // at worst the app asks the server first, as before
+    }
+
+    /// When the newest announced mail arrived that an answer of the server to the app has overtaken: the list has it
+    /// from there, or it is read or gone, so the Keychain's copy is never shown again.
+    static var seen: Date? {
+        get { read("seen") }
+        set { try? write(newValue, "seen") }
+    }
+
+    static func delete() { for key in ["account", "notified", "device", "renewed", "news", "seen"] { SecItemDelete(item(key) as CFDictionary) } }
 
     private static func read<T: Decodable>(_ key: String) -> T? {
         var result: CFTypeRef?

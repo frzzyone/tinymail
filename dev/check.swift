@@ -449,6 +449,56 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         expect(Date.now.timeIntervalSince(ended) < 1, "listening stops when cancelled")
         let other = try await JMAP(server: server + "/open", username: "", secret: "test-token")
         await fails("no event source says so", containing: "no event source") { try await other.listen {} }
+        // What a notification hands to the app: its rows, kept as the Keychain keeps them, and shown without the server.
+        let me = Account(server: "mail.example.com", username: "me", secret: "x")
+        let inboxes = [Source(account: "a1", filter: inbox), Source(account: "a2", filter: ["inMailbox": "t-in"])]
+        try await post("/deliver", ["account": "a1", "id": "n1", "name": "Nora", "subject": "News one", "when": "2027-01-01T10:00:00Z"])
+        try await post("/deliver", ["account": "a2", "id": "n2", "name": "Nora", "subject": "News two", "when": "2027-01-01T11:00:00Z", "box": "t-in"])
+        let pushed = try await jmap.news(since: try Date("2027-01-01T00:00:00Z", strategy: .iso8601)).mail
+        expect(pushed.map(\.id) == [id("n2", in: "a2"), id("n1")], "news: what the push is about, newest first")
+        let handed = try JSONDecoder().decode(News.self, from: JSONEncoder().encode(News(pushed, for: me)))
+        expect(handed.emails(for: me) == pushed, "news: reads back the same, by account")
+        expect(handed.emails(for: Account(server: "other.example.com", username: "me", secret: "x")).isEmpty
+               && handed.emails(for: Account(server: "mail.example.com", username: "you", secret: "x")).isEmpty, "news: nothing for another login")
+        expect(handed.emails(for: Account(server: "mail.example.com", username: "me", secret: "new", web: "/m/{id}")) == pushed, "news: a new password is the same login")
+        let more = News(Array(pushed.prefix(1)), kept: pushed + shownFirst, for: me).emails(for: me)
+        expect(more.count == 10 && more.prefix(2) == pushed.prefix(2) && Set(more.map(\.id)).count == 10
+               && more.map(\.receivedAt) == more.map(\.receivedAt).sorted(by: >), "news: the newest ten, each once")
+        // Not async: nothing in here can wait for the server.
+        func opened(_ sources: [Source], showing emails: [Email], news: [Email]) -> MailList {
+            var list = MailList(sources, showing: emails)
+            list.insert(news, in: sources)
+            return list
+        }
+        try await post("/drop") // and the server answers nothing, until after the rows are there
+        var start = opened(inboxes, showing: saved.emails, news: handed.emails(for: me))
+        expect(start.emails.count == 52 && start.emails.prefix(3).map(\.id) == [id("n2", in: "a2"), id("n1"), id("e1")], "news: on top of the saved start, before the server answers")
+        await fails("news: the server did not answer meanwhile") { _ = try await update(id("n1"), ["keywords/$flagged": true]) }
+        expect(!start.insert(pushed, in: inboxes) && start.emails.count == 52, "news: no row twice")
+        while !start.reachedEnd { start.add(try await jmap.emails(start.next)) }
+        expect(Set(start.emails.map(\.id)).count == start.emails.count && start.emails.count == 67
+               && start.emails.map(\.receivedAt) == start.emails.map(\.receivedAt).sorted(by: >), "news: the list scrolls on below as before: \(start.emails.count)")
+        expect(opened([inboxes[0]], showing: saved.emails, news: pushed).emails.prefix(2).map(\.id) == [id("n1"), id("e1")], "news: only the account that is shown")
+        expect(opened([Source(account: "a9", filter: inbox)], showing: [], news: pushed).emails.isEmpty, "news: nothing of an account that is not shown")
+        for (what, filter) in [("another mailbox", ["inMailbox": "mb-ar"]), ("a search", ["text": "news"]), ("a search in the inbox", ["inMailbox": "mb-in", "text": "news"]),
+                               ("a filter", MailFilter.unread.condition.merging(inbox) { $1 })] as [(String, [String: Any])] {
+            expect(opened([Source(account: "a1", filter: filter)], showing: [], news: pushed).emails.isEmpty, "news: not into \(what)")
+        }
+        expect(opened(inboxes, showing: [], news: pushed).emails == pushed, "news: into an empty inbox")
+        let old = shownFirst[10]
+        expect(opened(inboxes, showing: Array(shownFirst.prefix(5)), news: [old] + pushed).emails.map(\.id) == pushed.map(\.id) + shownFirst.prefix(5).map(\.id),
+               "news: mail older than the last row waits for its page")
+        expect(opened(inboxes, showing: shownFirst, news: [old, pushed[1], old]).emails.map(\.id) == [pushed[1].id] + shownFirst.map(\.id), "news: mail in the list stays where it is")
+        var read = pushed[1]
+        read.keywords["$seen"] = true
+        let newer = opened(inboxes, showing: [read] + shownFirst, news: pushed).emails
+        expect(newer.count == 52 && newer[1].id == read.id && !newer[1].isUnread, "news: the list's own copy is the newer one")
+        try await post("/deliver", ["account": "a1", "id": "n3", "name": "Nora", "subject": String(repeating: "long ", count: 4000), "when": "2027-01-01T12:00:00Z"])
+        let long3 = try await jmap.news(since: pushed[0].receivedAt).mail
+        expect(long3.map(\.emailId) == ["n3"] && News(long3, kept: pushed, for: me).emails(for: me) == pushed, "news: a row too big for the Keychain is left to the server")
+        let size = try JSONEncoder().encode(News(pushed + shownFirst, for: me)).count
+        expect(size < 163_840, "news: what the Keychain holds is bounded")
+        print("      10 rows take \(size) bytes")
         print("all good")
     }
 }
