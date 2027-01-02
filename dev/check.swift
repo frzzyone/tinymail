@@ -356,11 +356,131 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         let both2 = try await jmap.full([id("e1"), id("e2"), id("e1", in: "a2")])
         both2.forEach(SavedMail.save)
         expect(both2.count == 3 && both2.allSatisfy { SavedMail.load($0.id) == $0 }, "kept messages read back the same, by account")
-        SavedMail.deleteAll(except: [id("e2")])
-        expect(!SavedMail.has(id("e1")) && !SavedMail.has(id("e1", in: "a2")) && SavedMail.has(id("e2")), "only wanted messages stay")
+        // The text a notification leaves for the app: whole or not at all, given up on in time, and where the app looks.
+        expect(SavedMail.shared == nil && SavedMail.old.path.hasSuffix("/Caches/Mail"), "text: no shared folder on the Mac, so the check never touches one")
+        try await post("/deliver", ["account": "a1", "id": "big1", "name": "Big", "subject": "Big", "when": "2026-12-20T00:00:00Z", "box": "mb-ar",
+                                    "html": "<p>" + String(repeating: "é", count: 3000) + "</p>"])
+        let whole = try await jmap.full([id("big1"), id("e1")], ahead: true, upTo: 300_000)
+        expect(Set(whole.map(\.id)) == [id("big1"), id("e1")] && whole.first { $0.emailId == "big1" }?.bodyValues?["html"]?.value.count == 3007,
+               "text: under the limit, a text comes whole")
+        whole.forEach(SavedMail.save)
+        expect(whole.allSatisfy { SavedMail.load($0.id) == $0 }, "text: and reads back the same")
+        SavedMail.delete(id("big1"))
+        let cut = try await jmap.full([id("big1"), id("e1")], ahead: true, upTo: 1000)
+        expect(cut.map(\.id) == [id("e1")], "text: over the limit, a message is left out, not kept cut short")
+        expect(try await jmap.full([id("big1")]).first?.bodyValues?["html"]?.value.count == 3007, "text: without a limit, every text comes whole")
+        try await post("/stall")
+        let began = Date.now, slow = Task { try? await jmap.full([id("e1")], ahead: true, upTo: 300_000) }
+        try await Task.sleep(for: .milliseconds(300))
+        slow.cancel()
+        let given = await slow.value, waited = Date.now.timeIntervalSince(began)
+        expect(given == nil && waited < 1, "text: a slow server is given up on at once: \(waited.formatted()) s")
+        // The move to the shared folder, with folders made up for it.
+        let home = SavedMail.folder, oldPlace = URL.temporaryDirectory.appending(path: UUID().uuidString), shared = URL.temporaryDirectory.appending(path: UUID().uuidString + "/Library/Caches/Mail")
+        SavedMail.old = home
+        SavedMail.moveIn()
+        expect(SavedMail.has(id("e1")), "text: where there is no shared folder, everything stays where it is")
+        SavedMail.old = oldPlace; SavedMail.folder = oldPlace
+        whole.forEach(SavedMail.save)
+        SavedMail.folder = shared
+        SavedMail.moveIn()
+        expect(SavedMail.load(id("big1")) == whole.first { $0.emailId == "big1" } && !FileManager.default.fileExists(atPath: oldPlace.path), "text: what was kept moves to the shared folder")
+        SavedMail.folder = oldPlace
+        SavedMail.save(whole[0])
+        SavedMail.folder = shared
+        SavedMail.delete(id("e1"))
+        SavedMail.moveIn()
+        expect(!SavedMail.has(id("e1")) && SavedMail.has(id("big1")) && !FileManager.default.fileExists(atPath: oldPlace.path), "text: never onto what is there already, and nothing stays in the old place")
+        SavedMail.deleteAll()
+        SavedMail.folder = home; SavedMail.old = home
+        // What is kept, and what is cleared. Dates are made up: a file's modification date is when it was last used.
+        let day = 86400.0
+        func keptFile(_ id: Email.ID, part: String? = nil) -> URL { SavedMail.folder.appending(path: id.account).appending(path: id.email + (part.map { "." + $0 } ?? "")) }
+        func used(_ id: Email.ID, part: String? = nil, daysAgo days: Double) throws {
+            try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-days * day)], ofItemAtPath: keptFile(id, part: part).path)
+        }
+        func keptSize() -> Int {
+            (FileManager.default.enumerator(at: SavedMail.folder, includingPropertiesForKeys: [.fileSizeKey])?.compactMap { ($0 as? URL).flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } } ?? []).reduce(0, +)
+        }
+        let marked = try URL(fileURLWithPath: SavedMail.folder.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        expect(marked == true, "kept: the folder is left out of backups")
+        // A part comes from the server once. The copy on the phone is changed here, to tell the two apart.
+        let logo = html.image("logo@shop")!
+        let fetched = try await jmap.data(logo, account: "a1", of: "e2")
+        expect(fetched.starts(with: [0x89, 0x50]) && SavedMail.part("b-logo", of: id("e2")) == fetched, "kept: a part that was opened")
+        await SavedMail.save(Data("from the phone".utf8), part: "b-logo", of: id("e2"))
+        let notes = try await jmap.email(id("e3")).files[0]
+        try await post("/drop") // and the server is not there
+        expect(try await jmap.data(logo, account: "a1", of: "e2") == Data("from the phone".utf8), "kept: it opens again without the server")
+        await SavedMail.save(Data("kept notes".utf8), part: notes.blobId!, of: id("e3"))
+        expect(try String(contentsOf: try await jmap.download(notes, account: "a1", of: "e3"), encoding: .utf8) == "kept notes", "kept: an attachment too, under its own name")
+        await fails("kept: the server was not asked meanwhile") { _ = try await update(id("e1"), ["keywords/$flagged": true]) }
+        expect(try await jmap.data(logo, account: "a1").starts(with: [0x89, 0x50]) && !SavedMail.hasPart("b-logo", of: id("e1")), "kept: only for the message it was opened in")
+        let names = Set(try FileManager.default.contentsOfDirectory(atPath: SavedMail.folder.appending(path: "a1").path))
+        expect(names == ["e1", "e2", "e2.b-logo", "e3.b-notes"], "kept: file names hold ids only: \(names.sorted())")
+        SavedMail.largest = 10
+        await SavedMail.save(Data(count: 11), part: "big", of: id("e2"))
+        await SavedMail.save(Data(count: 10), part: "small", of: id("e2"))
+        expect(!SavedMail.hasPart("big", of: id("e2")) && SavedMail.hasPart("small", of: id("e2")), "kept: not a part over the limit")
+        SavedMail.largest = 50_000_000
+        expect(!SavedMail.hasPart("../e1", of: id("e2")) && !SavedMail.hasPart("b.logo", of: id("e2")) && !SavedMail.hasPart(String(repeating: "b", count: 253), of: id("e2")), "kept: a part's id can't leave the folder either")
+        // 30 days without use. Reading is using.
+        try used(id("e1"), daysAgo: 31); try used(id("e2"), daysAgo: 31); try used(id("e2"), part: "b-logo", daysAgo: 29)
+        try used(id("e3"), part: "b-notes", daysAgo: 31); try used(id("e1", in: "a2"), daysAgo: 400)
+        expect(SavedMail.load(id("e2")) != nil, "kept: an old message is opened again")
+        SavedMail.clear(SavedMail.folder, keeping: [id("e1", in: "a2")])
+        expect(!SavedMail.has(id("e1")) && !SavedMail.hasPart("b-notes", of: id("e3")), "cleared: what was not used for 30 days")
+        expect(SavedMail.has(id("e2")) && SavedMail.hasPart("b-logo", of: id("e2")) && SavedMail.hasPart("small", of: id("e2")), "cleared: not what was used since, however old")
+        expect(SavedMail.has(id("e1", in: "a2")), "cleared: not the messages held ready, whatever their age")
+        // Too much: the least recently used goes first, not the oldest mail.
+        both2.forEach(SavedMail.save)
+        await SavedMail.save(Data(count: 2000), part: "b-held", of: id("e1", in: "a2"))
+        try used(id("e1"), daysAgo: 3); try used(id("e2"), daysAgo: 20); try used(id("e2"), part: "b-logo", daysAgo: 2); try used(id("e2"), part: "small", daysAgo: 1)
+        try used(id("e1", in: "a2"), daysAgo: 25); try used(id("e1", in: "a2"), part: "b-held", daysAgo: 25)
+        _ = SavedMail.load(id("e2")) // the older mail is used now, the newer one was not for three days
+        SavedMail.clear(SavedMail.folder, keeping: [id("e1", in: "a2")], over: keptSize() - 1)
+        expect(!SavedMail.has(id("e1")) && SavedMail.has(id("e2")) && SavedMail.hasPart("b-logo", of: id("e2")), "cleared: over the limit, the least recently used first")
+        await SavedMail.save(Data(count: 10), part: "b-new", of: id("new1")) // just written, and no list knows it yet
+        SavedMail.clear(SavedMail.folder, keeping: [id("e1", in: "a2")], over: keptSize() - 1)
+        expect(!SavedMail.hasPart("b-logo", of: id("e2")) && SavedMail.has(id("e2")) && SavedMail.hasPart("b-new", of: id("new1")), "cleared: one at a time, and what was just saved goes last")
+        SavedMail.clear(SavedMail.folder, keeping: [id("e1", in: "a2")], over: 0)
+        expect(!SavedMail.has(id("e2")) && !SavedMail.hasPart("b-new", of: id("new1")) && SavedMail.has(id("e1", in: "a2")) && SavedMail.hasPart("b-held", of: id("e1", in: "a2")),
+               "cleared: the messages held ready stay with their parts, whatever the limit")
+        // A message that no longer exists takes its text and parts along, and only its own.
+        both2.forEach(SavedMail.save)
+        await SavedMail.save(Data(count: 1), part: "b1", of: id("e2")); await SavedMail.save(Data(count: 1), part: "b1", of: id("e21")); await SavedMail.save(Data(count: 1), part: "b1", of: id("gone1"))
+        SavedMail.delete(id("e2"))
+        expect(!SavedMail.has(id("e2")) && !SavedMail.hasPart("b1", of: id("e2")) && SavedMail.hasPart("b1", of: id("e21")) && SavedMail.has(id("e1")), "cleared: a deleted message, with its parts")
+        await fails("a message that is gone says so", containing: "no longer exists") { _ = try await jmap.email(id("gone1")) }
+        expect(!SavedMail.hasPart("b1", of: id("gone1")), "cleared: what the server no longer has")
+        SavedMail.delete(id("e1")); SavedMail.delete(id("e1", in: "a2"))
+        expect(!SavedMail.has(id("e1")) && !SavedMail.has(id("e1", in: "a2")) && SavedMail.has(id("e2")) == false && SavedMail.hasPart("b1", of: id("e21")), "only wanted messages stay")
+        // Ahead: what the newest messages carry, pictures and attachments, within bounds.
+        SavedMail.deleteAll()
+        let carriers = try await jmap.full([id("e2"), id("e3")]).sorted { $0.emailId < $1.emailId }, two = carriers.map(\.id)
+        carriers.forEach(SavedMail.save)
+        let sizes = carriers.flatMap(\.files).compactMap(\.size)
+        expect(sizes.count == 4 && sizes[2] == 20 && sizes.allSatisfy { $0 >= 20 }, "ahead: the server says how large each part is: \(sizes)")
+        expect(try await jmap.keepParts(of: two, each: 20) == 1 && SavedMail.hasPart("b-notes", of: id("e3")) && !SavedMail.hasPart("b-logo", of: id("e2")), "ahead: a part that is too big is not fetched")
+        expect(try await jmap.keepParts(of: two, total: sizes[0] + sizes[1] - 1) == 1 && SavedMail.hasPart("b-logo", of: id("e2")) && !SavedMail.hasPart("b-photo", of: id("e2")),
+               "ahead: it stops where all of them together reach the limit")
+        expect(try await jmap.keepParts(of: two) == 2 && SavedMail.hasPart("b-photo", of: id("e2")) && SavedMail.hasPart("b-photo", of: id("e3")), "ahead: then the rest")
+        await SavedMail.save(Data("from the phone".utf8), part: "b-photo", of: id("e3"))
+        expect(try await jmap.keepParts(of: two) == 0 && SavedMail.part("b-photo", of: id("e3")) == Data("from the phone".utf8), "ahead: nothing is fetched twice")
+        try used(id("e3"), daysAgo: 31)
+        try await jmap.keepParts(of: two)
+        SavedMail.clear(SavedMail.folder, keeping: [])
+        expect(!SavedMail.has(id("e3")) && SavedMail.has(id("e2")), "ahead: looking at a text is not using it")
+        var sizeless = try JSONDecoder().decode(Email.self, from: Data(String(decoding: JSONEncoder().encode(carriers[1]), as: UTF8.self).replacing("\"size\"", with: "\"no size\"").utf8))
+        sizeless.accountId = "a1"
+        SavedMail.delete(id("e3")); SavedMail.save(sizeless)
+        expect(sizeless.files.count == 2 && sizeless.files.allSatisfy { $0.size == nil } && SavedMail.load(id("e3")) == sizeless, "ahead: a text saved by an older build states no sizes")
+        expect(try await jmap.keepParts(of: two) == 0 && !SavedMail.hasPart("b-notes", of: id("e3")), "ahead: so its parts wait to be opened")
+        both2.filter { $0.emailId == "e2" }.forEach(SavedMail.save)
         expect(!SavedMail.has(id("../a1/e2")) && !SavedMail.has(id("a1/e2", in: "..")) && !SavedMail.has(id("e2/")), "ids can't leave the folder")
         SavedMail.deleteAll()
         expect(!SavedMail.has(id("e2")), "kept messages deleted")
+        expect(!SavedMail.hasPart("b-logo", of: id("e2")) && !FileManager.default.fileExists(atPath: SavedMail.folder.path), "cleared: everything on signing out, parts too")
 
         // The saved start: same mail, still split by account, and usable without logging in again.
         // Not through the file: that is refused while the Mac is locked, as it should be.
@@ -499,6 +619,12 @@ func fails(_ what: String, containing text: String = "", _ body: () async throws
         let size = try JSONEncoder().encode(News(pushed + shownFirst, for: me)).count
         expect(size < 163_840, "news: what the Keychain holds is bounded")
         print("      10 rows take \(size) bytes")
+        // Signing out while a part is on its way: nothing of it stays. The server takes half a second over this one.
+        SavedMail.deleteAll()
+        async let late = jmap.data(logo, account: "a1", name: "slow", of: "e2")
+        try await Task.sleep(for: .milliseconds(100))
+        SavedMail.deleteAll()
+        expect(try await late == fetched && !SavedMail.hasPart("b-logo", of: id("e2")), "signed out: a part that arrives later is not kept")
         print("all good")
     }
 }

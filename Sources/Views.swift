@@ -497,7 +497,7 @@ struct Reader: View {
                                 // The last lines can scroll clear of the buttons.
                                 bottom: 72 + (store.isOffline ? OfflineLabel.floating : 0) + (code == nil ? 0 : OfflineLabel.floating)) { key in
                         guard let jmap = store.jmap, let part = email.image(key) else { throw URLError(.fileDoesNotExist) }
-                        return (try await jmap.data(part, account: email.accountId), part.type)
+                        return (try await jmap.data(part, account: email.accountId, of: email.emailId), part.type)
                     }
                     .ignoresSafeArea(edges: .bottom)
                     .overlay(alignment: .bottom) { buttons(email, current ?? email) }
@@ -567,7 +567,7 @@ struct Reader: View {
                     HStack {
                         ForEach(email.listedFiles, id: \.self) { file in
                             Button(file.name ?? "Attachment", systemImage: "paperclip") {
-                                Task { await store.persist("download") { preview = try await store.jmap?.download(file, account: email.accountId) } }
+                                Task { await store.persist("download") { preview = try await store.jmap?.download(file, account: email.accountId, of: email.emailId) } }
                             }
                         }
                     }

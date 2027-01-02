@@ -19,12 +19,16 @@ struct Address: Codable, Hashable {
 struct Part: Codable, Hashable {
     let partId, blobId, name, cid: String?
     let type: String
+    var size: Int? // in bytes, as the server states it. Missing in a text saved before build 24.
 }
 
 struct Email: Codable, Identifiable, Hashable {
-    struct BodyValue: Codable, Hashable { let value: String }
-    /// JMAP ids are only unique within an account.
-    struct ID: Hashable { let account, email: String }
+    struct BodyValue: Codable, Hashable {
+        let value: String
+        var isTruncated: Bool? // true when the server cut the text short, which only `full(_:ahead:upTo:)` asks for
+    }
+    /// JMAP ids are only unique within an account. Nonisolated, so that `SavedMail.clear` can use it off the main actor.
+    nonisolated struct ID: Hashable { let account, email: String }
     var id: ID { ID(account: accountId, email: emailId) }
     var accountId = "" // filled in by the client, not part of the JSON
     let emailId: String
@@ -388,23 +392,28 @@ struct JMAP {
     }
 
     func email(_ id: Email.ID) async throws -> Email {
-        guard let email = try await full([id]).first else { throw JMAPError("This message no longer exists.") }
+        guard let email = try await full([id]).first else {
+            SavedMail.delete(id) // nothing of it stays on the phone either
+            throw JMAPError("This message no longer exists.")
+        }
         return email
     }
 
-    /// Messages with their text. `ahead` is for before anyone asked for them.
-    func full(_ ids: [Email.ID], ahead: Bool = false) async throws -> [Email] {
+    /// Messages with their text. `ahead` is for before anyone asked for them. With `bytes`, the server sends no more
+    /// than that of each text (RFC 8621 section 4.2), and a message with a longer one is left out: half a text is
+    /// never kept as the whole.
+    func full(_ ids: [Email.ID], ahead: Bool = false, upTo bytes: Int? = nil) async throws -> [Email] {
         let accounts = Dictionary(grouping: ids, by: \.account).map { (id: $0, emails: $1.map(\.email)) }
         let results = try await call(accounts.map { ("Email/get", $0.id, [
             "ids": $0.emails,
             "properties": Email.listProperties + ["htmlBody", "textBody", "attachments", "bodyValues"],
-            "bodyProperties": ["partId", "blobId", "name", "type", "cid"],
+            "bodyProperties": ["partId", "blobId", "name", "type", "cid", "size"],
             "fetchHTMLBodyValues": true, "fetchTextBodyValues": true,
-        ]) }, ahead: ahead)
+        ].merging(bytes.map { ["maxBodyValueBytes": $0] } ?? [:]) { $1 }) }, ahead: ahead)
         return try accounts.enumerated().flatMap { index, account in
             var list: [Email] = try results.list(index)
             for i in list.indices { list[i].accountId = account.id }
-            return list
+            return list.filter { $0.bodyValues?.values.contains { $0.isTruncated == true } != true }
         }
     }
 
@@ -445,8 +454,15 @@ struct JMAP {
         }
     }
 
-    func data(_ part: Part, account: String, name: String = "attachment") async throws -> Data {
+    /// A part's bytes: an inline picture, an attachment. With `email`, the message it is in, they are kept on the phone
+    /// and come from there the next time. They are never asked for again to see whether they are still right: what
+    /// a blob id stands for does not change (RFC 8620 section 6).
+    /// `ahead` is for before anyone asked for them: only on a network that costs nothing (not mobile data, not Low
+    /// Data Mode), and behind everything the user is waiting for.
+    func data(_ part: Part, account: String, name: String = "attachment", of email: String? = nil, ahead: Bool = false) async throws -> Data {
         guard let blobId = part.blobId else { throw JMAPError("This attachment can't be downloaded.") }
+        let message = email.map { Email.ID(account: account, email: $0) }, emptied = SavedMail.emptied
+        if let message, let kept = SavedMail.part(blobId, of: message) { return kept }
         var url = downloadTemplate
         for (key, value) in ["accountId": account, "blobId": blobId, "type": part.type, "name": name] {
             let escaped = value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
@@ -454,18 +470,51 @@ struct JMAP {
         }
         var request = URLRequest(url: try Self.secure(URL(string: url, relativeTo: sessionURL)))
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
-        return try await Self.fetch(request).0
+        if ahead {
+            request.allowsExpensiveNetworkAccess = false; request.allowsConstrainedNetworkAccess = false
+            request.networkServiceType = .background
+        }
+        let data = try await Self.fetch(request).0
+        if let message, emptied == SavedMail.emptied { await SavedMail.save(data, part: blobId, of: message) } // not after signing out
+        return data
     }
 
-    /// Opened attachments. The app empties this at launch and on signing out.
+    /// Downloads ahead what these messages carry, inline pictures and attachments, so that they too open at once:
+    /// for the newest messages, whose texts are kept, in that order, one part at a time. Only parts the server says
+    /// are no larger than `each` (10 MB), and only until those of the messages so far come to `total` (200 MB), on
+    /// the phone already or not: so what is fetched ahead stays bounded, leaves room for what the user opened
+    /// (`SavedMail.clear`), and is never fetched twice. A text saved before build 24 states no sizes: its parts
+    /// wait to be opened, as before. Returns how many parts it fetched.
+    @discardableResult func keepParts(of ids: [Email.ID], each: Int = 10_000_000, total: Int = 200_000_000) async throws -> Int {
+        var room = total, fetched = 0
+        for id in ids {
+            await Task.yield() // reading a text takes a moment of the main actor: never fifty in a row
+            for part in SavedMail.load(id, used: false)?.files ?? [] {
+                guard let blob = part.blobId, let size = part.size, size <= each, (id.email + blob).utf8.count < 255 else { continue }
+                room -= size
+                if room < 0 { return fetched }
+                if SavedMail.hasPart(blob, of: id) { continue }
+                try Task.checkCancellation()
+                do { _ = try await data(part, account: id.account, of: id.email, ahead: true) }
+                catch let error as JMAPError where error.status == 404 { continue } // the server no longer has this one: the others are still wanted
+                // Not kept (no room on the phone, or larger than the server said): stop, or the next part would go the same way.
+                guard SavedMail.hasPart(blob, of: id) else { return fetched }
+                fetched += 1
+            }
+        }
+        return fetched
+    }
+
+    /// Opened attachments under the names their senders gave them, for the preview. The app empties this at launch
+    /// and on signing out; what stays on the phone is `SavedMail`'s copy, named by ids only.
     static let downloads = URL.temporaryDirectory.appending(path: "Attachments")
 
-    /// Downloads to a fresh temporary folder and returns the file.
-    func download(_ part: Part, account: String) async throws -> URL {
+    /// Downloads to a fresh temporary folder and returns the file. `email` as for `data`.
+    func download(_ part: Part, account: String, of email: String? = nil) async throws -> URL {
         // The name comes from the sender: keep only a last path component.
         let name = ((part.name ?? "") as NSString).lastPathComponent
         let safeName = ["", ".", "..", "/"].contains(name) ? "attachment" : name
-        let data = try await data(part, account: account, name: safeName)
+        let data = try await data(part, account: account, name: safeName, of: email)
         let folder = Self.downloads.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appending(path: safeName)
@@ -739,39 +788,122 @@ struct Snapshot: Codable {
     }
 }
 
-/// The text of messages likely to be opened next, one file each. A message's text never changes (RFC 8621 section 4),
-/// only its keywords and mailboxes, and those come from the list. In Caches, like the snapshot.
+/// What was downloaded of messages, so that it opens again at once and without the server: a message's text, one file
+/// each, and beside it every part of it that was opened (an inline picture, an attachment). Neither ever changes
+/// (RFC 8621 section 4, RFC 8620 section 6); a message's keywords and mailboxes do, and those come from the list.
+/// In the folder the app shares with its notification extension (an App Group): NotificationService saves the text
+/// of new mail there before its notification shows, so that a tap opens the mail without the server. In that
+/// folder's Library/Caches, and marked as left out of backups: unlike the app's own Caches, a shared folder is
+/// backed up unless told otherwise. File names hold ids only: `<account>/<email>` for
+/// a text, `<account>/<email>.<blob>` for a part. A file's modification date says when it was last used, which is
+/// all `clear` needs, so there is no index to keep.
 enum SavedMail {
-    static var folder = URL.cachesDirectory.appending(path: "Mail")
+    /// Where all this was before the folder was shared, and still is where there is none: the app then works as it did.
+    static var old = URL.cachesDirectory.appending(path: "Mail")
+    #if os(iOS)
+    /// Nil when the app was signed without the App Group.
+    static let shared = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.frzzy.tinymail")
+    #else
+    static let shared: URL? = nil // the Mac app keeps no mail, and dev/check.swift names a folder of its own
+    #endif
+    static var folder = shared?.appending(path: "Library/Caches/Mail") ?? old
+
+    /// Brings what the old place holds to the shared folder, once, at launch. Not onto what NotificationService has
+    /// begun there before the app was first opened: then the old goes, and only costs downloads.
+    static func moveIn() {
+        guard folder != old else { return }
+        try? FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.moveItem(at: old, to: folder)
+        try? FileManager.default.removeItem(at: old)
+    }
     static var protection: Data.WritingOptions = .completeFileProtectionUnlessOpen // the check turns it off, to run on a locked Mac
+    /// A part larger than this is not kept: 50 MB.
+    static var largest = 50_000_000
 
     /// Ids come from the server, so nothing but the characters RFC 8620 section 1.2 allows may end up in a path.
-    private static func file(_ id: Email.ID) -> URL? {
-        let safe = [id.account, id.email].allSatisfy { $0.wholeMatch(of: /[A-Za-z0-9_-]{1,255}/) != nil }
-        return safe ? folder.appending(path: id.account).appending(path: id.email) : nil
+    /// A dot is not among them: it can only be the one between a message and its part.
+    private static func file(_ id: Email.ID, part: String? = nil) -> URL? {
+        let safe = ([id.account, id.email] + (part.map { [$0] } ?? [])).allSatisfy { $0.wholeMatch(of: /[A-Za-z0-9_-]{1,255}/) != nil }
+        let name = id.email + (part.map { "." + $0 } ?? "")
+        return safe && name.utf8.count <= 255 ? folder.appending(path: id.account).appending(path: name) : nil // a longer name is no file name
+    }
+
+    /// Reading is using, unless it is only a look: the file's date becomes now.
+    private static func read(_ file: URL?, used: Bool = true) -> Data? {
+        guard let file, let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
+        if used { try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: file.path) }
+        return data
+    }
+
+    private nonisolated static func write(_ data: Data, to file: URL, in folder: URL, _ protection: Data.WritingOptions) {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Each time: `deleteAll` takes the folder away, and the mark with it.
+        var top = folder, mark = URLResourceValues()
+        mark.isExcludedFromBackup = true
+        try? top.setResourceValues(mark)
+        try? data.write(to: file, options: [.atomic, protection])
     }
 
     static func has(_ id: Email.ID) -> Bool { file(id).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
 
-    static func load(_ id: Email.ID) -> Email? {
-        guard let file = file(id), var email = try? JSONDecoder().decode(Email.self, from: Data(contentsOf: file)) else { return nil }
+    /// `used` is false for a look that is not the user's: it must not make the text seem wanted.
+    static func load(_ id: Email.ID, used: Bool = true) -> Email? {
+        guard var email = read(file(id), used: used).flatMap({ try? JSONDecoder().decode(Email.self, from: $0) }) else { return nil }
         email.accountId = id.account
         return email
     }
 
     static func save(_ email: Email) {
-        guard let file = file(email.id) else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(email).write(to: file, options: [.atomic, protection])
+        if let file = file(email.id), let data = try? JSONEncoder().encode(email) { write(data, to: file, in: folder, protection) }
     }
 
-    static func deleteAll(except ids: Set<Email.ID> = []) {
-        if ids.isEmpty { try? FileManager.default.removeItem(at: folder); return }
+    static func hasPart(_ blob: String, of id: Email.ID) -> Bool { file(id, part: blob).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+
+    static func part(_ blob: String, of id: Email.ID) -> Data? { read(file(id, part: blob)) }
+
+    /// Written off the main actor: a part can be many megabytes, and the list may be scrolling.
+    static func save(_ data: Data, part blob: String, of id: Email.ID) async {
+        guard data.count <= largest, let file = file(id, part: blob) else { return }
+        let folder = folder, protection = protection
+        let before = emptied
+        await Task.detached { write(data, to: file, in: folder, protection) }.value
+        if emptied != before { try? FileManager.default.removeItem(at: file) } // signed out while it was written
+    }
+
+    /// A message's text and parts, when it no longer exists.
+    static func delete(_ id: Email.ID) {
+        let account = folder.appending(path: id.account)
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: account.path)) ?? [] where name == id.email || name.hasPrefix(id.email + ".") {
+            try? FileManager.default.removeItem(at: account.appending(path: name))
+        }
+    }
+
+    /// Everything, on signing out.
+    static func deleteAll() { emptied += 1; try? FileManager.default.removeItem(at: folder) }
+    /// How often everything was deleted, so that a download that ends after signing out leaves nothing behind.
+    private(set) static var emptied = 0
+
+    /// Makes room. What was not used for `age` (30 days) goes; then, while everything together takes more than
+    /// `limit` (500 MB), what was used least recently goes first. The messages in `keeping` stay whatever their age
+    /// and size, with their parts: the newest and the unread ones, which the app holds ready.
+    /// Off the main actor (`folder` is passed in for that): it looks at every file, and nothing waits for it.
+    nonisolated static func clear(_ folder: URL, keeping: Set<Email.ID>, olderThan age: TimeInterval = 30 * 86400,
+                                  over limit: Int = 500_000_000, now: Date = .now) {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        var rest: [(file: URL, used: Date, size: Int)] = [], total = 0
         for account in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
-            for email in (try? FileManager.default.contentsOfDirectory(atPath: folder.appending(path: account).path)) ?? []
-            where !ids.contains(Email.ID(account: account, email: email)) {
-                try? FileManager.default.removeItem(at: folder.appending(path: account).appending(path: email))
+            for file in (try? FileManager.default.contentsOfDirectory(at: folder.appending(path: account), includingPropertiesForKeys: Array(keys))) ?? [] {
+                let values = try? file.resourceValues(forKeys: keys)
+                let used = values?.contentModificationDate ?? now, size = values?.fileSize ?? 0
+                let email = String(file.lastPathComponent.prefix { $0 != "." })
+                if keeping.contains(Email.ID(account: account, email: email)) { total += size }
+                else if now.timeIntervalSince(used) > age { try? FileManager.default.removeItem(at: file) }
+                else { total += size; rest.append((file, used, size)) }
             }
+        }
+        for old in rest.sorted(by: { $0.used < $1.used }) where total > limit {
+            try? FileManager.default.removeItem(at: old.file)
+            total -= old.size
         }
     }
 }

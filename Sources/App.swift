@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         try? FileManager.default.removeItem(at: JMAP.downloads)
+        SavedMail.moveIn()
         return true
     }
 
@@ -192,7 +193,8 @@ extension Email.ID {
         loaded == query && query.search.isEmpty && filter == nil && (accountID == jmap?.primaryAccountId || showsAllInboxes) && mailboxID == startMailbox
     }
 
-    /// Downloads the newest messages in the inbox, and unread ones further down, so they open at once.
+    /// Downloads the newest messages in the inbox, and unread ones further down, so they open at once, and makes room
+    /// among what else was kept (`SavedMail.clear`).
     private func keepMail() {
         guard let jmap, showsStart else { return }
         let newest = emails.prefix(50), unreadInboxes = sources.map {
@@ -207,17 +209,28 @@ extension Email.ID {
                     ids += try await jmap.emails(unreadInboxes, limit: 100).flatMap(\.emails).map(\.id).filter { !ids.contains($0) }
                 }
                 if Task.isCancelled { return }
-                SavedMail.deleteAll(except: Set(ids))
+                // Not on the main actor, and not waited for: the list has just appeared, and this looks at every file.
+                let folder = SavedMail.folder, held = Set(ids)
+                Task.detached(priority: .utility) { SavedMail.clear(folder, keeping: held) }
                 let missing = ids.filter { !SavedMail.has($0) }
                 for start in stride(from: 0, to: missing.count, by: 5) { // small, so a weak signal still gets some through
                     let mail = try await jmap.full(Array(missing[start..<min(start + 5, missing.count)]), ahead: true)
                     if Task.isCancelled { return } // signed out, or a newer check took over
                     mail.forEach(SavedMail.save)
                 }
+                // Then what the newest carry, once for each set of them. Not in the time iOS gives a push in the
+                // background: that is for the rows and the texts.
+                let carrying = newest.map(\.id)
+                if carrying != carried, UIApplication.shared.applicationState != .background {
+                    try await jmap.keepParts(of: carrying)
+                    if !Task.isCancelled { carried = carrying }
+                }
             } catch {}
         }
     }
     private var keeping: Task<Void, Never>?
+    /// The newest messages whose parts `keepMail` last went through to the end.
+    private var carried: [Email.ID] = []
 
     private var startMailbox: String? {
         jmap.flatMap { $0.accounts.count > 1 ? Self.allInboxes : mailbox(role: "inbox", in: $0.primaryAccountId)?.id }
@@ -238,6 +251,9 @@ extension Email.ID {
         // A push started the app on a locked phone and this with it; then the app was opened and showed its saved
         // start. Going on would empty that list and close the mail a tapped notification opened.
         guard jmap == nil else { return }
+        // Another login starts with nothing kept: ids are only unique within one server, and a download that ended
+        // just after signing out may have left its file behind.
+        if self.account != account { SavedMail.deleteAll() }
         isLive = true
         jmap = client; allMailboxes = mailboxes; self.identities = identities
         restoreDraft()
@@ -273,7 +289,7 @@ extension Email.ID {
         UIApplication.shared.unregisterForRemoteNotifications() // stops them even if the server didn't hear
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         UNUserNotificationCenter.current().setNotificationCategories([]) // their titles hold sign-in codes
-        tapped = nil; pending = [:]; leaving = []; marks = [:]; countdown?.cancel(); undo = nil; isOffline = false; announced = nil
+        tapped = nil; pending = [:]; leaving = []; marks = [:]; countdown?.cancel(); undo = nil; isOffline = false; announced = nil; carried = []
         Keychain.delete(); Snapshot.delete()
         keeping?.cancel(); SavedMail.deleteAll()
         genuine = []; checked = []; Avatars.shared.deleteAll()
@@ -359,6 +375,11 @@ extension Email.ID {
             guard query == wanted, changes == before else { return }
             var fresh = MailList(sources)
             fresh.add(pages)
+            // The open mail had a row here and this answer has none: moved or deleted elsewhere, or its row was only
+            // what a notification left. The server says which.
+            if let open = full?.id, loaded == wanted, list.emails.contains(where: { $0.id == open }), !fresh.emails.contains(where: { $0.id == open }) {
+                Task { await confirm(open) }
+            }
             isLive = true
             allMailboxes = boxes; list = fresh; loaded = wanted
             isOffline = false; answers += 1
@@ -412,16 +433,41 @@ extension Email.ID {
         await persist("open") {
             guard let jmap else { return }
             let email: Email
-            if let shown = list.emails.first(where: { $0.id == id }), var saved = SavedMail.load(id) {
-                saved.keywords = shown.keywords; saved.mailboxIds = shown.mailboxIds
+            if var saved = SavedMail.load(id) {
+                // The list's row is newer in what can change, and wins. The mail of a tapped notification may have no
+                // row yet (the list showed a search, or is still empty): then as NotificationService saved it, a
+                // moment ago, and the row's as soon as the list has it (Reader's `current`).
+                if let shown = list.emails.first(where: { $0.id == id }) { saved.keywords = shown.keywords; saved.mailboxIds = shown.mailboxIds }
+                else { Task { await confirm(id) } } // nothing vouches for where it is now, or that it still exists
                 email = saved
-            } else { email = try await jmap.email(id) }
+            } else {
+                // Not kept: the server's word. Kept from here on, so the next time it opens at once, from a search
+                // or another mailbox too.
+                email = try await jmap.email(id)
+                if self.jmap != nil { SavedMail.save(email) } // not for a login that signed out meanwhile
+            }
             guard emailID == id, self.jmap != nil else { return }
             full = email
             clearNotification(id)
             if asChanged(email).isUnread { Task { await setRead(email, true) } } // also if the message is closed meanwhile
         }
         if emailID == id, opened == nil, !Task.isCancelled { emailID = nil } // back to the list, not an endless spinner
+    }
+
+    /// A saved text opened without its row shows at once, as saved. Then the server says where the mail is now (in
+    /// Spam no remote pictures load), or that it is gone. Without an answer it stays as saved.
+    private func confirm(_ id: Email.ID) async {
+        await persist("confirm") { // asked again while the server can't be reached, for as long as the mail is open
+            guard emailID == id, let jmap else { return }
+            guard let now = try await jmap.full([id]).first else {
+                SavedMail.delete(id)
+                if emailID == id { emailID = nil } // back to the list
+                throw JMAPError("This message no longer exists.")
+            }
+            guard self.jmap != nil else { return }
+            SavedMail.save(now) // so the next time it opens as it is now
+            if full?.id == id { full?.mailboxIds = now.mailboxIds } // not the keywords: the mail has just been marked as read
+        }
     }
 
     private func clearNotification(_ id: Email.ID) {
@@ -548,6 +594,8 @@ extension Email.ID {
                     if let error = error as? JMAPError, error.type == "notFound" { // deleted elsewhere
                         gone = true
                         list.emails.removeAll { $0.id == change.id }
+                        SavedMail.delete(change.id)
+                        if full?.id == change.id { Task { await confirm(change.id) } } // open: say so, and back to the list
                     } else if error != nil { refused.append(change); continue } else { settle(change) }
                     hide(change)
                 }

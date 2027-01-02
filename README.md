@@ -5,11 +5,11 @@ A small, fast mail app for iPhone, iPad and the Mac menu bar, for people whose m
 ## What it does
 
 - **One inbox for everything.** Every mail account of your login in a single list, and search across all your mail. A filter shows only what is unread, flagged or has attachments.
-- **Opens at once.** The iPhone app shows your inbox as you left it, then catches up with the server. Your newest and unread inbox messages are kept on the phone, so they open without waiting.
+- **Opens at once.** The iPhone app shows your inbox as you left it, then catches up with the server. Your newest and unread inbox messages are kept on the phone, so they open without waiting. On Wi-Fi it fetches the attachments of the newest ones too. Anything else you open is kept until you haven't used it for 30 days, or until it all takes more than 500 MB.
 - **The usual jobs, close at hand.** Reply, forward, archive, delete, flag and move. Hold a sender's picture to pick several emails at once, and undo if it was a mistake. An unfinished message is still there if iOS closes the app.
 - **Sign-in codes, one tap away.** A mail with a one-time code shows it in the list, in the mail and in the notification, ready to copy. The phone finds it by itself, in English and Vietnamese, and offers it for an hour.
 - **An assistant that keeps your mail on the phone.** It sums up a message, lists what you are asked to do and drafts a reply for you to check. It uses Apple Intelligence on the device, so it needs iOS 26 and an iPhone or iPad that has it.
-- **Notifications without handing over your mail.** They show the sender and subject, but the relay that passes them on only learns that something changed. This needs a relay of your own, see below.
+- **Notifications without handing over your mail.** They show the sender and subject, and a tap opens the mail at once, but the relay that passes them on only learns that something changed. This needs a relay of your own, see below.
 - **Your newest mail in the Mac menu bar.** The latest 15 messages, or only the unread ones. A click opens the message in your mail server's web app.
 
 It has no ads or tracking code, and your login is kept in the Keychain.
@@ -46,7 +46,7 @@ ASC_KEY_ID=App Store Connect key id
 ASC_ISSUER_ID=App Store Connect issuer id
 ```
 
-Leave `PUSH_RELAY` empty to go without notifications. The last two are only for `dev/upload.sh`. Replace `com.frzzy.tinymail` with your own bundle id in `project.yml`, `Sources/Keychain.swift` and `relay/worker.js`, then run `xcodegen generate`.
+Leave `PUSH_RELAY` empty to go without notifications. The last two are only for `dev/upload.sh`. Replace `com.frzzy.tinymail` with your own bundle id in `project.yml`, `Sources/Keychain.swift`, `Sources/JMAP.swift` and `relay/worker.js`, and register the App Group `group.` plus that id for your team, then run `xcodegen generate`.
 
 To run your own relay, put your team id and APNs key id in `relay/worker.config.json`, sign in with `npx cf auth login`, then `sh relay/deploy.sh` and, once, `npx cf workers secrets update APNS_KEY --worker tinymail-push --text "$(cat AuthKey_XXXX.p8)"`.
 

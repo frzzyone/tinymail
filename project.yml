@@ -8,7 +8,7 @@ configFiles: {Debug: Local.xcconfig, Release: Local.xcconfig} # yours, not in gi
 settings:
   SWIFT_VERSION: "6.0"
   SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
-  CURRENT_PROJECT_VERSION: 23 # each upload to TestFlight needs a higher one
+  CURRENT_PROJECT_VERSION: 24 # each upload to TestFlight needs a higher one
 targets:
   TinyMail:
     type: application
@@ -20,6 +20,8 @@ targets:
       properties:
         aps-environment: development # the upload to TestFlight switches it to production
         keychain-access-groups: [$(AppIdentifierPrefix)com.frzzy.tinymail]
+        # The folder NotificationService leaves the text of new mail in, for the app to open it from (SavedMail).
+        com.apple.security.application-groups: [group.com.frzzy.tinymail]
     info:
       path: Info.plist
       properties:
@@ -48,6 +50,7 @@ targets:
       path: Notify/Notify.entitlements
       properties:
         keychain-access-groups: [$(AppIdentifierPrefix)com.frzzy.tinymail]
+        com.apple.security.application-groups: [group.com.frzzy.tinymail] # only SavedMail's folder, to save texts in
     info:
       path: Notify/Info.plist
       properties:

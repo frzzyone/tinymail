@@ -264,6 +264,15 @@ def run(request):
                 found = [emails[i] for i in reversed(a["ids"]) if i in emails]
                 result = {"list": [{k: e.get(k, [] if k.endswith(":all") else None) if k.startswith("header:") else e[k]
                                     for k in a["properties"]} for e in found]}
+                if (most := a.get("maxBodyValueBytes")) and "bodyValues" in a["properties"]:  # RFC 8621 section 4.2
+                    for e in result["list"]:
+                        e["bodyValues"] = {p: {"value": v["value"].encode()[:most].decode(errors="ignore"),
+                                               "isTruncated": len(v["value"].encode()) > most} for p, v in e["bodyValues"].items()}
+                if "size" in a.get("bodyProperties", ()):  # RFC 8621 section 4.1.4: how large each part is
+                    for e in result["list"]:
+                        for k in ("htmlBody", "textBody", "attachments"):
+                            if k in e:
+                                e[k] = [{**p, "size": len(blobs.get(p.get("blobId"), b""))} for p in e[k]]
             elif name == "Email/set":
                 result = email_set(a, created)
             elif name == "EmailSubmission/set":
@@ -279,6 +288,7 @@ def run(request):
 
 
 drops = 0
+stall = False
 garble = False
 state = 0
 left = 0  # test only: how many one-click unsubscribes arrived
@@ -334,6 +344,8 @@ class Handler(BaseHTTPRequestHandler):
                              "a2": {"name": "team@example.com", "accountCapabilities": {MAIL: {}}}}})
         parts = self.path.split("/")
         if parts[1] == "dl" and (blob := blobs.get(parts[3].replace("%2D", "-"))):
+            if parts[4].startswith("slow"):  # test only: a download that is still under way when something else happens
+                time.sleep(0.5)
             return self.reply(200, blob, "text/plain")
         self.reply(404)
 
@@ -375,6 +387,13 @@ class Handler(BaseHTTPRequestHandler):
         time.sleep(DELAY)
         body = self.rfile.read(int(self.headers["Content-Length"]))
         authorized = self.headers.get("Authorization") == f"Bearer {TOKEN}"
+        global stall
+        if self.path == "/stall":  # test only: the next request is answered three seconds late
+            stall = True
+            return self.reply(200, {})
+        if stall:
+            stall = False
+            time.sleep(3)
         with lock:
             self.post(body)
         if authorized and (self.path == "/deliver"

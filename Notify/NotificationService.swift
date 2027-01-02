@@ -29,6 +29,7 @@ nonisolated final class NotificationService: UNNotificationServiceExtension, @un
 
     @MainActor private static func content(for push: [AnyHashable: Any]) async throws -> UNNotificationContent? {
         guard let account = Keychain.load() else { return nil }
+        let started = ContinuousClock.now
         let jmap = try await JMAP(server: account.server, username: account.username, secret: account.secret)
         if let id = push["subscription"] as? String, let code = push["code"] as? String {
             // The mail server sends nothing until it gets this code back.
@@ -49,6 +50,15 @@ nonisolated final class NotificationService: UNNotificationServiceExtension, @un
         // without a pause in between, so that pushes in a row each add theirs.
         // Not if the user signed out meanwhile: signing out has deleted them.
         if !mail.isEmpty, Keychain.load() == account { Keychain.add(news: mail, for: account) }
+        // Their texts too, into the folder shared with the app, so that a tap opens the mail without the server. One
+        // at a time, the newest first, while the rest of this goes on. No text of more than 300 KB, in the little
+        // memory an extension gets, and nothing in Low Data Mode (`ahead`). What is missing, the app asks for as before.
+        let texts = Task {
+            for email in mail.prefix(3) where SavedMail.shared != nil && !SavedMail.has(email.id) {
+                guard let found = try? await jmap.full([email.id], ahead: true, upTo: 300_000) else { return }
+                if let text = found.first, Keychain.load() == account { SavedMail.save(text) } // not for a login that signed out
+            }
+        }
         let contents = mail.map { email in
             let content = UNMutableNotificationContent()
             content.title = email.from?.first?.display ?? "New mail"
@@ -89,6 +99,11 @@ nonisolated final class NotificationService: UNNotificationServiceExtension, @un
             return quiet
         }
         Keychain.notified = mail[0].receivedAt
+        // The notification waits for the texts, but never more than 3 seconds, and not at all once 20 of the 30 seconds
+        // iOS allows are gone. `notified` is set above, so the wait can't make another push announce the same mail.
+        let limit = Task { try? await Task.sleep(until: min(.now + .seconds(3), started + .seconds(20))); texts.cancel() }
+        await texts.value
+        limit.cancel()
         // One push can stand for several messages; this one can only become the newest.
         for older in contents.dropFirst().reversed() {
             try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: older, trigger: nil))
